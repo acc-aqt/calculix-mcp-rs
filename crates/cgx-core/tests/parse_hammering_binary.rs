@@ -3,7 +3,11 @@ use std::path::PathBuf;
 
 #[test]
 fn test_parse_hammering_binary() {
-    let test_path = PathBuf::from("/Users/carlo/Downloads/CCXMDL_20211201_hammering_SC2000_contactmpc_origK_glob.frd");
+    // Binary .frd of the "hammering" contact model; set HAMMERING_FRD to its path to run this test.
+    let Some(test_path) = std::env::var_os("HAMMERING_FRD").map(PathBuf::from) else {
+        eprintln!("Skipping test: HAMMERING_FRD not set");
+        return;
+    };
     if !test_path.exists() {
         eprintln!("Skipping test: hammering file not found at {:?}", test_path);
         return;
