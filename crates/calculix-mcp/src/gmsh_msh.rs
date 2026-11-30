@@ -125,10 +125,10 @@ fn nodes_per_element(element_type: u32) -> Option<usize> {
         2 | 8 => 3,
         3 | 4 => 4,
         7 => 5,
-        6 | 9 => 6,
+        6 | GMSH_TRI6 => 6,
         5 | 16 => 8,
         10 => 9,
-        11 => 10,
+        GMSH_TET10 => 10,
         _ => return None,
     })
 }
