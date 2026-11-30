@@ -531,6 +531,13 @@ mod tests {
         (dir, roots)
     }
 
+    /// A sandbox holding the block-with-hole part as `block_hole.step`.
+    fn block_hole_sandbox(tag: &str) -> (PathBuf, Arc<Roots>) {
+        let (dir, roots) = sandbox(tag);
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        (dir, Arc::new(roots))
+    }
+
     fn input(size: f64) -> CadMeshIn {
         CadMeshIn {
             step_path: "block_hole.step".into(),
@@ -1047,10 +1054,9 @@ mod tests {
 
     #[tokio::test]
     async fn without_cut_planes_the_gmsh_script_is_unchanged() {
-        let (dir, roots) = sandbox("uncut-script");
-        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let (dir, roots) = block_hole_sandbox("uncut-script");
         let cfg = fake_gmsh(&dir, "exit 1");
-        let _ = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        let _ = mesh(roots, Some(cfg), input(4.0)).await.unwrap_err();
         let script = std::fs::read_to_string(staged_run_dir(&dir).join(GEO_NAME)).unwrap();
         assert_eq!(
             script,
@@ -1085,9 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn gmsh_one_cut_plane_keeps_the_half_behind_its_normal_and_lists_the_cut_face() {
         let Some(cfg) = real_gmsh() else { return };
-        let (dir, roots) = sandbox("half");
-        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
-        let roots = Arc::new(roots);
+        let (dir, roots) = block_hole_sandbox("half");
         let full = mesh(roots.clone(), Some(cfg.clone()), input(4.0)).await.unwrap();
         let full_volume = checked_volume(&roots, &dir, "block_hole.inp");
         assert!(full.faces.iter().all(|f| !f.cut), "{:?}", full.faces);
@@ -1127,9 +1131,7 @@ mod tests {
     #[tokio::test]
     async fn gmsh_an_oblique_cut_plane_through_the_centre_halves_the_part() {
         let Some(cfg) = real_gmsh() else { return };
-        let (dir, roots) = sandbox("oblique");
-        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
-        let roots = Arc::new(roots);
+        let (dir, roots) = block_hole_sandbox("oblique");
         // The block with its hole is point-symmetric about its centre, so any plane through the centre halves it.
         let normal = [1.0, 1.0, 1.0];
         let p = CadMeshIn {
@@ -1153,9 +1155,7 @@ mod tests {
     #[tokio::test]
     async fn gmsh_two_cut_planes_keep_a_quarter_with_sets_for_every_cut_face() {
         let Some(cfg) = real_gmsh() else { return };
-        let (dir, roots) = sandbox("quarter");
-        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
-        let roots = Arc::new(roots);
+        let (dir, roots) = block_hole_sandbox("quarter");
         // x <= 20 through the hole axis and z <= 5: the x cut meets the hole, so it leaves two 11 x 5 mm faces.
         let p = CadMeshIn {
             cut_planes: vec![plane([20.0, 0.0, 0.0], [1.0, 0.0, 0.0]), plane([0.0, 0.0, 5.0], [0.0, 0.0, 1.0])],
@@ -1165,38 +1165,35 @@ mod tests {
         let volume = checked_volume(&roots, &dir, "block_hole.inp");
         assert!((volume / CAD_VOLUME - 0.25).abs() < 0.005, "quarter {} of CAD {}", volume, CAD_VOLUME);
 
-        let cut: Vec<(&str, [f64; 3], f64)> = out
-            .faces
-            .iter()
-            .filter(|f| f.cut)
-            .map(|f| (f.name.as_str(), f.normal.unwrap(), f.area))
-            .collect();
+        let cut: Vec<&FaceRow> = out.faces.iter().filter(|f| f.cut).collect();
+        let along = |normal: [f64; 3]| -> Vec<&FaceRow> { cut.iter().copied().filter(|f| close(&f.normal.unwrap(), &normal, 1e-9)).collect() };
+        let (z_cut, x_cut) = (along([0.0, 0.0, 1.0]), along([1.0, 0.0, 0.0]));
+        assert_eq!((cut.len(), z_cut.len(), x_cut.len()), (3, 1, 2), "{:?}", out.faces);
         let half_lid = 600.0 - 8.0 * std::f64::consts::PI;
-        let want = [([0.0, 0.0, 1.0], half_lid), ([1.0, 0.0, 0.0], 55.0), ([1.0, 0.0, 0.0], 55.0)];
-        assert_eq!(cut.len(), 3, "{:?}", out.faces);
-        let mut by_normal: Vec<([f64; 3], f64)> = cut.iter().map(|c| (c.1, c.2)).collect();
-        by_normal.sort_by(|a, b| b.0[2].partial_cmp(&a.0[2]).unwrap());
-        for ((normal, area), (want_normal, want_area)) in by_normal.iter().zip(want) {
-            assert!(close(normal, &want_normal, 1e-9) && (area - want_area).abs() < 1e-6 * want_area, "{:?}", cut);
-        }
+        assert!((z_cut[0].area - half_lid).abs() < 1e-6 * half_lid, "{:?}", z_cut);
+        assert!(x_cut.iter().all(|f| (f.area - 55.0).abs() < 1e-6 * 55.0), "{:?}", x_cut);
 
         let m = cgx_core::read_inp_mesh(&dir.join("block_hole.inp")).unwrap();
-        let mut seen = std::collections::HashSet::new();
-        for (name, normal, _) in &cut {
-            assert!(seen.insert(*name), "one row per cut face: {:?}", cut);
-            assert!(!m.sets[&format!("N_{}", name)].node_ids.is_empty(), "N_{}", name);
-            let faces = cgx_core::faces_of_surface(&m, &format!("S_{}", name)).unwrap();
-            assert!(!faces.is_empty(), "S_{}", name);
-            assert!(faces.iter().all(|f| close(&f.normal, normal, 1e-9)), "S_{} faces out along {:?}", name, normal);
+        let names: std::collections::HashSet<&str> = cut.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names.len(), 3, "one row per cut face: {:?}", cut);
+        for f in &cut {
+            assert!(!m.sets[&format!("N_{}", f.name)].node_ids.is_empty(), "N_{}", f.name);
+            let faces = cgx_core::faces_of_surface(&m, &format!("S_{}", f.name)).unwrap();
+            assert!(!faces.is_empty(), "S_{}", f.name);
+            let normal = f.normal.unwrap();
+            assert!(
+                faces.iter().all(|t| close(&t.normal, &normal, 1e-9)),
+                "S_{} faces out along {:?}",
+                f.name,
+                normal
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_zero_or_non_finite_cut_plane_is_refused_before_gmsh_runs() {
-        let (dir, roots) = sandbox("bad-plane");
-        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
-        let roots = Arc::new(roots);
+        let (dir, roots) = block_hole_sandbox("bad-plane");
         let cfg = fake_gmsh(&dir, "touch ran; exit 1");
         for (bad, field) in [
             (plane([0.0; 3], [0.0; 3]), "cut_planes[1].normal"),
@@ -1218,9 +1215,7 @@ mod tests {
     #[tokio::test]
     async fn gmsh_a_cut_plane_that_misses_or_removes_the_part_is_invalid() {
         let Some(cfg) = real_gmsh() else { return };
-        let (dir, roots) = sandbox("miss");
-        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
-        let roots = Arc::new(roots);
+        let (dir, roots) = block_hole_sandbox("miss");
         let mid = plane([20.0, 15.0, 5.0], [0.0, 0.0, 1.0]);
         // Above the block with the normal up keeps all of it; with the normal down, it keeps nothing.
         for (miss, words) in [
