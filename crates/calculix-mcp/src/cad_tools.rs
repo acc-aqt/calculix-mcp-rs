@@ -45,6 +45,9 @@ pub struct CadMeshIn {
     pub min_size: Option<f64>,
     /// Largest element size in mm (default: size)
     pub max_size: Option<f64>,
+    /// Replace an existing output file (default false)
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -106,6 +109,11 @@ struct Staged {
 fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged, ToolError> {
     let step = roots.existing(&p.step_path, &["step", "stp"])?;
     let output = roots.creatable(&p.output_path, &["inp"])?;
+    if output.exists() && !p.overwrite {
+        return Err(
+            ToolError::new("RESULTS_EXIST", format!("{} already exists", roots.display(&output))).hint("Pass overwrite=true or choose another output_path.")
+        );
+    }
     let (_, run_dir) = new_run_dir(roots.first(), "gmsh")?;
     std::fs::copy(&step, run_dir.join(STEP_NAME)).map_err(|e| ToolError::internal(format!("copy {}: {}", roots.display(&step), e)))?;
     std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes)).map_err(ToolError::internal)?;
@@ -227,7 +235,21 @@ mod tests {
             size,
             min_size: None,
             max_size: None,
+            overwrite: false,
         }
+    }
+
+    /// A stand-in for Gmsh: a shell script with this body.
+    fn fake_gmsh(dir: &Path, body: &str) -> Arc<GmshConfig> {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = dir.join("fake-gmsh.sh");
+        std::fs::write(&binary, format!("#!/bin/sh\n{}\n", body)).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Arc::new(GmshConfig {
+            binary,
+            env_passthrough: Vec::new(),
+            grace: Duration::from_millis(200),
+        })
     }
 
     /// `$GMSH_BIN`, else `gmsh` on the PATH or in the usual install folders. Tests skip without it.
@@ -295,5 +317,31 @@ mod tests {
         );
         assert!(error < 0.01, "mesh volume {} vs CAD {} ({:.3} %)", c.mass.volume, CAD_VOLUME, error * 100.0);
         let _ = std::fs::remove_dir_all(Path::new(&dir));
+    }
+
+    #[tokio::test]
+    async fn an_existing_output_is_refused_unless_overwrite_is_set() {
+        let (dir, roots) = sandbox("exists");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        std::fs::write(dir.join("block_hole.inp"), "** keep me\n").unwrap();
+        let cfg = fake_gmsh(&dir, "exit 1");
+        let e = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "RESULTS_EXIST", "{}", e.message);
+        assert!(e.message.contains("block_hole.inp"), "{}", e.message);
+        assert!(e.hint.unwrap().contains("overwrite=true"));
+        assert_eq!(std::fs::read_to_string(dir.join("block_hole.inp")).unwrap(), "** keep me\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_overwrite_true_replaces_an_existing_output() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("overwrite");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        std::fs::write(dir.join("block_hole.inp"), "** old\n").unwrap();
+        let out = mesh(Arc::new(roots), Some(cfg), CadMeshIn { overwrite: true, ..input(4.0) }).await.unwrap();
+        assert!(out.mesh.elements > 100);
+        assert!(!std::fs::read_to_string(dir.join("block_hole.inp")).unwrap().contains("** old"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
