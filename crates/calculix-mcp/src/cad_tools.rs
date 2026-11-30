@@ -264,6 +264,12 @@ fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, To
     })
 }
 
+/// `x` rounded to `decimals` places, to drop floating-point noise such as 299.99999999999994 (and -0).
+fn rounded(x: f64, decimals: i32) -> f64 {
+    let scale = 10f64.powi(decimals);
+    (x * scale).round() / scale + 0.0
+}
+
 /// Mean outward unit normal of a surface's mesh faces, weighted by area.
 fn mean_normal(faces: &[cgx_core::Face]) -> [f64; 3] {
     let sum = faces.iter().fold([0.0; 3], |acc, f| [0, 1, 2].map(|k| acc[k] + f.area * f.normal[k]));
@@ -290,28 +296,28 @@ fn face_table(run_dir: &Path, include: &Path) -> Result<Vec<FaceRow>, String> {
         let brep_name = format!("face_{}.brep", tag);
         let brep = std::fs::read_to_string(run_dir.join(&brep_name)).map_err(|e| format!("Gmsh wrote no {}: {}", brep_name, e))?;
         let surface = occ_face::read(&brep).map_err(|e| format!("{}: {}", brep_name, e))?;
-        let centroid = [cx, cy, cz];
+        let centroid = [cx, cy, cz].map(|x| rounded(x, 6));
         let nodes = m.sets.get(&format!("N_{}", name)).map_or(0, |s| s.node_ids.len());
         let (mut normal, mut axis, mut radius) = (None, None, None);
         match surface {
             Surface::Plane => {
                 let faces = cgx_core::faces_of_surface(&m, &format!("S_{}", name)).unwrap_or_default();
-                normal = (!faces.is_empty()).then(|| mean_normal(&faces));
+                normal = (!faces.is_empty()).then(|| mean_normal(&faces).map(|x| rounded(x, 9)));
             }
             Surface::Cylinder { origin, axis: d, radius: r } => {
                 let along: f64 = (0..3).map(|k| (centroid[k] - origin[k]) * d[k]).sum();
                 axis = Some(Axis {
-                    point: [0, 1, 2].map(|k| origin[k] + along * d[k]),
-                    direction: d,
+                    point: [0, 1, 2].map(|k| rounded(origin[k] + along * d[k], 6)),
+                    direction: d.map(|x| rounded(x, 9)),
                 });
-                radius = Some(r);
+                radius = Some(rounded(r, 6));
             }
             _ => {}
         }
         rows.push(FaceRow {
             name,
             surface_type: surface.kind().into(),
-            area,
+            area: rounded(area, 6),
             centroid,
             normal,
             axis,
