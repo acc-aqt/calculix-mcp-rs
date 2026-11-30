@@ -367,4 +367,39 @@ mod tests {
         assert!(!dir.join("two_blocks.inp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn gmsh_an_unreadable_step_file_returns_gmsh_message() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("unreadable");
+        std::fs::write(dir.join("block_hole.step"), "this is not a STEP file\n").unwrap();
+        let e = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "GMSH_FAILED", "{}", e.message);
+        assert!(e.message.contains("Could not read file"), "Gmsh's own message: {}", e.message);
+        assert!(e.hint.unwrap().contains("gmsh"), "the hint points at the run directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_non_step_input_is_refused_before_gmsh_runs() {
+        let (dir, roots) = sandbox("missing");
+        let roots = Arc::new(roots);
+        let cfg = fake_gmsh(&dir, "touch ran; exit 1");
+        let e = mesh(roots.clone(), Some(cfg.clone()), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "FILE_NOT_FOUND", "{}", e.message);
+        std::fs::write(dir.join("part.iges"), "").unwrap();
+        let e = mesh(
+            roots,
+            Some(cfg),
+            CadMeshIn {
+                step_path: "part.iges".into(),
+                ..input(4.0)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, "BAD_EXTENSION", "{}", e.message);
+        assert!(!dir.join(".calculix-mcp").exists(), "no Gmsh run was staged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
