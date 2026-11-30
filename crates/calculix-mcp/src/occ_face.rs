@@ -46,22 +46,22 @@ fn compose(a: &Trsf, b: &Trsf) -> Trsf {
     c
 }
 
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
 fn inverse(t: &Trsf) -> Result<Trsf, String> {
-    let m = |i: usize, j: usize| t[i % 3][j % 3];
-    let det = (0..3).map(|j| t[0][j] * (m(1, j + 1) * m(2, j + 2) - m(1, j + 2) * m(2, j + 1))).sum::<f64>();
+    // The inverse of the 3x3 part with rows r0, r1, r2 has columns r1 x r2, r2 x r0, r0 x r1, over the determinant.
+    let row = |i: usize| [t[i][0], t[i][1], t[i][2]];
+    let cols = [cross(row(1), row(2)), cross(row(2), row(0)), cross(row(0), row(1))];
+    let det: f64 = (0..3).map(|k| row(0)[k] * cols[0][k]).sum();
     if det.abs() < 1e-300 {
         return Err("a BREP location is singular".into());
     }
-    let mut inv = [[0.0; 4]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            inv[j][i] = (m(i + 1, j + 1) * m(i + 2, j + 2) - m(i + 1, j + 2) * m(i + 2, j + 1)) / det;
-        }
-    }
-    for i in 0..3 {
-        inv[i][3] = -(0..3).map(|k| inv[i][k] * t[k][3]).sum::<f64>();
-    }
-    Ok(inv)
+    Ok([0, 1, 2].map(|i| {
+        let r = cols.map(|c| c[i] / det);
+        [r[0], r[1], r[2], -(r[0] * t[0][3] + r[1] * t[1][3] + r[2] * t[2][3])]
+    }))
 }
 
 fn power(t: &Trsf, p: i64) -> Result<Trsf, String> {
@@ -289,17 +289,19 @@ Fa
 
     #[test]
     fn the_inverse_power_of_a_location_undoes_it() {
+        // 1: turn 90 degrees about x and shift by (100, 0, 0), so (x, y, z) -> (x + 100, -z, y); 2: its inverse.
         let locations = "Locations 2
 1
               1 0 0 100
+              0 0 -1 0
               0 1 0 0
-              0 0 1 0
 2  1 -1 0
 ";
-        let Surface::Cylinder { origin, .. } = read(&with_locations(locations, 2, 0)).unwrap() else {
+        let Surface::Cylinder { origin, axis, .. } = read(&with_locations(locations, 2, 0)).unwrap() else {
             panic!()
         };
-        assert!(close(origin, [-80.0, 15.0, -1.0]), "{:?}", origin);
+        assert!(close(origin, [-80.0, -1.0, -15.0]), "{:?}", origin);
+        assert!(close(axis, [0.0, 1.0, 0.0]), "{:?}", axis);
     }
 
     #[test]
