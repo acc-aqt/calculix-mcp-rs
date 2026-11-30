@@ -1191,4 +1191,53 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn a_zero_or_non_finite_cut_plane_is_refused_before_gmsh_runs() {
+        let (dir, roots) = sandbox("bad-plane");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let cfg = fake_gmsh(&dir, "touch ran; exit 1");
+        for (bad, field) in [
+            (plane([0.0; 3], [0.0; 3]), "cut_planes[1].normal"),
+            (plane([0.0; 3], [f64::NAN, 0.0, 1.0]), "cut_planes[1].normal"),
+            (plane([f64::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0]), "cut_planes[1].point"),
+        ] {
+            let p = CadMeshIn {
+                cut_planes: vec![plane([20.0, 15.0, 5.0], [0.0, 0.0, 1.0]), bad],
+                ..input(4.0)
+            };
+            let e = mesh(roots.clone(), Some(cfg.clone()), p).await.unwrap_err();
+            assert_eq!(e.code, "INVALID_ARGUMENT", "{}", e.message);
+            assert!(e.message.contains(field), "{} names {}", e.message, field);
+        }
+        assert!(!dir.join(".calculix-mcp").exists(), "no Gmsh run was staged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_a_cut_plane_that_misses_or_removes_the_part_is_invalid() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("miss");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let mid = plane([20.0, 15.0, 5.0], [0.0, 0.0, 1.0]);
+        // Above the block with the normal up keeps all of it; with the normal down, it keeps nothing.
+        for (miss, words) in [
+            (plane([0.0, 0.0, 50.0], [0.0, 0.0, 1.0]), "cut_planes[1] misses the part"),
+            (plane([0.0, 0.0, 50.0], [0.0, 0.0, -1.0]), "cut_planes[1] removes all of the part"),
+            (plane([0.0, 0.0, 7.0], [0.0, 0.0, -1.0]), "cut_planes[1] removes all of the part"),
+        ] {
+            let p = CadMeshIn {
+                cut_planes: vec![mid.clone(), miss],
+                ..input(4.0)
+            };
+            let e = mesh(roots.clone(), Some(cfg.clone()), p).await.unwrap_err();
+            assert_eq!(e.code, "INVALID_ARGUMENT", "{}", e.message);
+            assert!(e.message.contains(words), "{}", e.message);
+            assert!(e.hint.unwrap().contains("normal points away from"));
+        }
+        assert!(!dir.join("block_hole.inp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
