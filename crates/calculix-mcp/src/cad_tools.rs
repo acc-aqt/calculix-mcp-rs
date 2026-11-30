@@ -1123,4 +1123,30 @@ mod tests {
         assert_eq!(out.faces.len(), 7, "bottom, cut face, four half sides, half hole: {:?}", out.faces);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn gmsh_an_oblique_cut_plane_through_the_centre_halves_the_part() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("oblique");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        // The block with its hole is point-symmetric about its centre, so any plane through the centre halves it.
+        let normal = [1.0, 1.0, 1.0];
+        let p = CadMeshIn {
+            cut_planes: vec![plane([20.0, 15.0, 5.0], normal)],
+            ..input(4.0)
+        };
+        let out = mesh(roots.clone(), Some(cfg), p).await.unwrap();
+        let volume = checked_volume(&roots, &dir, "block_hole.inp");
+        assert!((volume / CAD_VOLUME - 0.5).abs() < 0.005, "half {} of CAD {}", volume, CAD_VOLUME);
+        let unit = normal.map(|x| x / 3f64.sqrt());
+        let cut: Vec<&FaceRow> = out.faces.iter().filter(|f| f.cut).collect();
+        assert!(!cut.is_empty(), "{:?}", out.faces);
+        for f in cut {
+            assert!(close(&f.normal.unwrap(), &unit, 1e-6), "{:?}", f);
+            let offset: f64 = (0..3).map(|k| (f.centroid[k] - [20.0, 15.0, 5.0][k]) * unit[k]).sum();
+            assert!(offset.abs() < 1e-6, "on the plane: {:?}", f);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
