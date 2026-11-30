@@ -18,6 +18,7 @@ mod gmsh_msh;
 mod inp_tools;
 mod jobs;
 mod mesh_tools;
+mod occ_face;
 mod paths;
 mod server;
 

@@ -11,6 +11,7 @@ use crate::cgx_tools::{new_run_dir, summarize, GroupGuard, MeshSummary};
 use crate::error::ToolError;
 use crate::gmsh_msh;
 use crate::jobs::{exit_parts, isolated_command, terminate_group};
+use crate::occ_face::{self, Surface};
 use crate::paths::Roots;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ const MAX_TIMEOUT_S: u64 = 3600;
 const STEP_NAME: &str = "part.step";
 const GEO_NAME: &str = "mesh.geo";
 const MSH_NAME: &str = "mesh.msh";
+/// One line per CAD surface from Gmsh: tag, area, centroid x y z (OpenCASCADE's values).
+const FACES_NAME: &str = "faces.txt";
 const MAX_LOG_LINES: usize = 20;
 
 /// The configured Gmsh binary and the limits of a run.
@@ -60,10 +63,42 @@ pub struct CadMeshOut {
     pub run_dir: String,
     /// The include file written: node and element counts, element types, bounding box (mm) and sets
     pub mesh: MeshSummary,
+    /// One row per CAD face n, named F<n> like its sets N_F<n> and S_F<n>
+    pub faces: Vec<FaceRow>,
     /// Gmsh's warning lines (at most 20)
     pub gmsh_warnings: Vec<String>,
     pub elapsed_s: f64,
     pub next: String,
+}
+
+/// A CAD face: its surface type from OpenCASCADE and where it is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceRow {
+    /// F<n>, the OpenCASCADE surface number; the same for the same STEP file at any mesh size
+    pub name: String,
+    /// plane | cylinder | cone | sphere | torus | other (OpenCASCADE's surface type)
+    pub surface_type: String,
+    /// mm^2, of the CAD face (OpenCASCADE)
+    pub area: f64,
+    /// mm, of the CAD face (OpenCASCADE)
+    pub centroid: [f64; 3],
+    /// Planes only: unit normal pointing out of the part (from the mesh faces of S_F<n>)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+    /// Cylinders only: the axis (OpenCASCADE), as the point on it nearest the centroid and a unit direction
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis: Option<Axis>,
+    /// Cylinders only: mm (OpenCASCADE)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    /// Mesh nodes on the face (the size of N_F<n>)
+    pub nodes: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Axis {
+    pub point: [f64; 3],
+    pub direction: [f64; 3],
 }
 
 /// Element sizes (target, min, max), checked.
@@ -89,7 +124,8 @@ fn timeout(t: Option<u64>) -> Result<Duration, ToolError> {
 }
 
 /// The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
-/// the surface) and one for the volume, element sizes, second order.
+/// the surface) and one for the volume, element sizes, second order. For the face table it also writes each surface's area and
+/// centroid to `faces.txt` and each face alone (a copy, deleted again) to `face_<n>.brep`, which names its surface type.
 fn geo_script((size, min, max): (f64, f64, f64)) -> String {
     format!(
         r#"SetFactory("OpenCASCADE");
@@ -105,11 +141,25 @@ surfaces[] = Surface{{:}};
 For i In {{0:#surfaces[]-1}}
   Physical Surface(surfaces[i]) = {{surfaces[i]}};
 EndFor
+Geometry.OCCExportOnlyVisible = 1;
+For i In {{0:#surfaces[]-1}}
+  s = surfaces[i];
+  area = Mass Surface{{s}};
+  c[] = CenterOfMass Surface{{s}};
+  Printf("%g %.17g %.17g %.17g %.17g", s, area, c[0], c[1], c[2]) >> "{FACES_NAME}";
+  copy[] = Translate {{0, 0, 0}} {{ Duplicata {{ Surface{{s}}; }} }};
+  Hide {{:}}
+  Show {{ Surface{{copy[0]}}; }}
+  Save Sprintf("face_%g.brep", s);
+  Recursive Delete {{ Surface{{copy[0]}}; }}
+EndFor
+Show {{:}}
 MeshSize{{ PointsOf{{ Volume{{:}}; }} }} = {size};
 Mesh.MeshSizeMin = {min};
 Mesh.MeshSizeMax = {max};
 Mesh.ElementOrder = 2;
 Mesh.Binary = 0;
+Mesh.MshFileVersion = 4.1;
 "#
     )
 }
@@ -167,7 +217,7 @@ async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path, timeout: Durat
     let log = std::fs::File::create(run_dir.join("gmsh.log")).map_err(ToolError::internal)?;
     let log_err = log.try_clone().map_err(ToolError::internal)?;
     let mut cmd = isolated_command(&cfg.binary, run_dir, &run_dir.join("tmp"), &[], &cfg.env_passthrough);
-    cmd.args(["-3", GEO_NAME, "-o", MSH_NAME, "-format", "msh41"]).stdout(log).stderr(log_err);
+    cmd.args(["-3", GEO_NAME, "-o", MSH_NAME]).stdout(log).stderr(log_err);
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolError::new("GMSH_FAILED", format!("cannot start {}: {}", cfg.binary.display(), e)))?;
@@ -199,6 +249,7 @@ fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, To
     let include = gmsh_msh::to_include(&msh, &s.header).map_err(|e| failed(roots, &s.run_dir, e))?;
     std::fs::write(&s.output, include).map_err(|e| ToolError::internal(format!("write {}: {}", roots.display(&s.output), e)))?;
     let mesh = summarize(roots, &s.output);
+    let faces = face_table(&s.run_dir, &s.output).map_err(|e| failed(roots, &s.run_dir, e))?;
     let next = format!(
         "Write a deck that includes {} (*INCLUDE, INPUT=...) with *MATERIAL and *SOLID SECTION, ELSET=Eall, then call mesh_check on the deck. Lengths are in mm.",
         mesh.file
@@ -206,10 +257,69 @@ fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, To
     Ok(CadMeshOut {
         run_dir: roots.display(&s.run_dir),
         mesh,
+        faces,
         gmsh_warnings: log_lines(&s.run_dir, "Warning"),
         elapsed_s: (elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
         next,
     })
+}
+
+/// Mean outward unit normal of a surface's mesh faces, weighted by area.
+fn mean_normal(faces: &[cgx_core::Face]) -> [f64; 3] {
+    let sum = faces.iter().fold([0.0; 3], |acc, f| [0, 1, 2].map(|k| acc[k] + f.area * f.normal[k]));
+    let len = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
+    sum.map(|x| x / len)
+}
+
+/// The face table: Gmsh's per-face area, centroid and BREP from the run directory, outward normals
+/// and node counts from the include file written.
+fn face_table(run_dir: &Path, include: &Path) -> Result<Vec<FaceRow>, String> {
+    let text = std::fs::read_to_string(run_dir.join(FACES_NAME)).map_err(|e| format!("Gmsh wrote no {}: {}", FACES_NAME, e))?;
+    let m = cgx_core::read_inp_mesh(include).map_err(|e| format!("cannot read the written mesh: {}", e))?;
+    let mut rows = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Vec<f64> = line
+            .split_whitespace()
+            .map(|t| t.parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("bad line in {}: {}", FACES_NAME, line))?;
+        let [tag, area, cx, cy, cz] = v[..] else {
+            return Err(format!("bad line in {}: {}", FACES_NAME, line));
+        };
+        let name = format!("F{}", tag);
+        let brep_name = format!("face_{}.brep", tag);
+        let brep = std::fs::read_to_string(run_dir.join(&brep_name)).map_err(|e| format!("Gmsh wrote no {}: {}", brep_name, e))?;
+        let surface = occ_face::read(&brep).map_err(|e| format!("{}: {}", brep_name, e))?;
+        let centroid = [cx, cy, cz];
+        let nodes = m.sets.get(&format!("N_{}", name)).map_or(0, |s| s.node_ids.len());
+        let (mut normal, mut axis, mut radius) = (None, None, None);
+        match surface {
+            Surface::Plane => {
+                let faces = cgx_core::faces_of_surface(&m, &format!("S_{}", name)).unwrap_or_default();
+                normal = (!faces.is_empty()).then(|| mean_normal(&faces));
+            }
+            Surface::Cylinder { origin, axis: d, radius: r } => {
+                let along: f64 = (0..3).map(|k| (centroid[k] - origin[k]) * d[k]).sum();
+                axis = Some(Axis {
+                    point: [0, 1, 2].map(|k| origin[k] + along * d[k]),
+                    direction: d,
+                });
+                radius = Some(r);
+            }
+            _ => {}
+        }
+        rows.push(FaceRow {
+            name,
+            surface_type: surface.kind().into(),
+            area,
+            centroid,
+            normal,
+            axis,
+            radius,
+            nodes,
+        });
+    }
+    Ok(rows)
 }
 
 /// The `cad_mesh` tool: stage, run Gmsh, convert, report.
@@ -404,6 +514,60 @@ mod tests {
         let exterior: Vec<(u32, u8)> = cgx_core::exterior_faces(&m).iter().map(|f| (f.element, f.face)).collect();
         assert_eq!(covered, exterior);
         let _ = std::fs::remove_dir_all(Path::new(&dir));
+    }
+
+    fn close(got: &[f64], want: &[f64], tol: f64) -> bool {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= tol)
+    }
+
+    /// The same line: parallel unit vectors, either sign.
+    fn parallel(a: [f64; 3], b: [f64; 3]) -> bool {
+        (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).abs() > 1.0 - 1e-9
+    }
+
+    #[tokio::test]
+    async fn gmsh_face_table_has_the_block_planes_and_the_hole_cylinder() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("table");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let out = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap();
+
+        let hole = 8.0 * std::f64::consts::PI * 10.0;
+        let lid = 1200.0 - 16.0 * std::f64::consts::PI;
+        // name, outward normal, area, centroid
+        let planes = [
+            ("F1", [-1.0, 0.0, 0.0], 300.0, [0.0, 15.0, 5.0]),
+            ("F2", [0.0, -1.0, 0.0], 400.0, [20.0, 0.0, 5.0]),
+            ("F3", [0.0, 0.0, 1.0], lid, [20.0, 15.0, 10.0]),
+            ("F4", [0.0, 1.0, 0.0], 400.0, [20.0, 30.0, 5.0]),
+            ("F5", [0.0, 0.0, -1.0], lid, [20.0, 15.0, 0.0]),
+            ("F6", [1.0, 0.0, 0.0], 300.0, [40.0, 15.0, 5.0]),
+        ];
+        assert_eq!(
+            out.faces.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]
+        );
+        for (row, (name, normal, area, centroid)) in out.faces.iter().zip(planes) {
+            assert_eq!((row.name.as_str(), row.surface_type.as_str()), (name, "plane"), "{:?}", row);
+            assert!(close(&row.normal.unwrap(), &normal, 1e-9), "{:?}", row);
+            assert!((row.area - area).abs() < 1e-6 * area, "{:?}", row);
+            assert!(close(&row.centroid, &centroid, 1e-6), "{:?}", row);
+            assert!(row.axis.is_none() && row.radius.is_none(), "{:?}", row);
+        }
+        let f7 = &out.faces[6];
+        assert_eq!(f7.surface_type, "cylinder", "{:?}", f7);
+        assert!((f7.radius.unwrap() - 4.0).abs() < 1e-9, "{:?}", f7);
+        let axis = f7.axis.as_ref().unwrap();
+        assert!(parallel(axis.direction, [0.0, 0.0, 1.0]), "{:?}", f7);
+        assert!(close(&axis.point, &[20.0, 15.0, 5.0], 1e-6), "{:?}", f7);
+        assert!((f7.area - hole).abs() < 1e-6 * hole, "{:?}", f7);
+        assert!(f7.normal.is_none(), "{:?}", f7);
+
+        for row in &out.faces {
+            let nset = out.mesh.sets.iter().find(|s| s.name == format!("N_{}", row.name)).unwrap();
+            assert_eq!(row.nodes, nset.size, "{:?}", row);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
