@@ -37,7 +37,8 @@ pub struct GmshConfig {
 pub struct CadMeshIn {
     /// STEP file (.step or .stp) with exactly one solid
     pub step_path: String,
-    /// Include file to write (.inp): *NODE (NSET=Nall) and *ELEMENT, TYPE=C3D10, ELSET=Eall
+    /// Include file to write (.inp): *NODE (NSET=Nall), *ELEMENT, TYPE=C3D10, ELSET=Eall, and per CAD
+    /// face n a node set N_F<n> and an element-face surface S_F<n>
     pub output_path: String,
     /// Target element size in mm (the STEP file's coordinates are converted to mm)
     pub size: f64,
@@ -294,6 +295,71 @@ mod tests {
             m.nodes, m.elements, c.mass.volume, CAD_VOLUME, out.gmsh_warnings
         );
         assert!(error < 0.01, "mesh volume {} vs CAD {} ({:.3} %)", c.mass.volume, CAD_VOLUME, error * 100.0);
+        let _ = std::fs::remove_dir_all(Path::new(&dir));
+    }
+
+    /// Inside the CAD solid of the fixture: the block, minus the hole around (20, 15) along z.
+    fn in_block_hole(p: [f64; 3]) -> bool {
+        let in_box = (0.0..=40.0).contains(&p[0]) && (0.0..=30.0).contains(&p[1]) && (0.0..=10.0).contains(&p[2]);
+        in_box && (p[0] - 20.0).hypot(p[1] - 15.0) > 4.0
+    }
+
+    #[tokio::test]
+    async fn gmsh_block_with_hole_gets_one_outward_face_surface_and_node_set_per_cad_face() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("faces");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let out = mesh(Arc::new(roots.clone()), Some(cfg), input(4.0)).await.unwrap();
+
+        // 6 block faces and the hole wall: OpenCASCADE surfaces 1-7.
+        let names = |kind: &str| -> Vec<String> {
+            let mut v: Vec<String> = out
+                .mesh
+                .sets
+                .iter()
+                .filter(|s| s.kind == kind && s.name.contains("_F"))
+                .map(|s| s.name.clone())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("surface"), (1..=7).map(|n| format!("S_F{}", n)).collect::<Vec<_>>());
+        assert_eq!(names("node"), (1..=7).map(|n| format!("N_F{}", n)).collect::<Vec<_>>());
+
+        let deck = "*INCLUDE, INPUT=block_hole.inp\n*MATERIAL, NAME=STEEL\n*ELASTIC\n210000, 0.3\n*SOLID SECTION, ELSET=Eall, MATERIAL=STEEL\n";
+        std::fs::write(dir.join("deck.inp"), deck).unwrap();
+        let c = check(&roots, MeshCheckIn { path: "deck.inp".into() }).unwrap();
+        assert_eq!(c.verdict, "OK", "{:?} {:?}", c.problems.items, c.notes);
+
+        // The surfaces cover every exterior face exactly once; each face's nodes are in the node set
+        // of its CAD face, and its outward normal leaves the CAD solid.
+        let m = cgx_core::read_inp_mesh(&dir.join("block_hole.inp")).unwrap();
+        let mut covered = Vec::new();
+        for n in 1..=7 {
+            let nset: std::collections::HashSet<u32> = m.sets[&format!("N_F{}", n)].node_ids.iter().copied().collect();
+            let faces = cgx_core::faces_of_surface(&m, &format!("S_F{}", n)).unwrap();
+            assert_eq!(faces.len(), m.surfaces[&format!("S_F{}", n)].len(), "every S_F{} entry is a valid tet face", n);
+            for f in &faces {
+                assert!(
+                    cgx_core::face_nodes(&m, f).iter().all(|id| nset.contains(id)),
+                    "S_F{} face {:?} leaves N_F{}",
+                    n,
+                    f,
+                    n
+                );
+                let step = |d: f64| [0, 1, 2].map(|k| f.centroid[k] + d * f.normal[k]);
+                assert!(
+                    !in_block_hole(step(1.0)) && in_block_hole(step(-1.0)),
+                    "S_F{} face {:?} does not face out of the part",
+                    n,
+                    f
+                );
+                covered.push((f.element, f.face));
+            }
+        }
+        covered.sort_unstable();
+        let exterior: Vec<(u32, u8)> = cgx_core::exterior_faces(&m).iter().map(|f| (f.element, f.face)).collect();
+        assert_eq!(covered, exterior);
         let _ = std::fs::remove_dir_all(Path::new(&dir));
     }
 }
