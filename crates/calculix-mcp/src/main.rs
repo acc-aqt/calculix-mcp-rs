@@ -20,6 +20,7 @@ mod jobs;
 mod mesh_tools;
 mod occ_face;
 mod paths;
+mod runs;
 mod server;
 
 use clap::Parser;

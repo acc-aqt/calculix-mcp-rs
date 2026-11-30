@@ -10,16 +10,16 @@
 //! a static scan cannot follow.
 
 use crate::error::ToolError;
-use crate::jobs::{exit_parts, isolated_command, kill_group, over_quota, terminate_group};
-use crate::mesh_tools::BBox;
+use crate::jobs::{exit_parts, isolated_command, over_quota};
+use crate::mesh_tools::{summarize, MeshSummary};
+use crate::runs::{self, new_run_dir, Waited};
 use crate::paths::Roots;
-use cgx_core::read_inp_mesh;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const CHEATSHEET: &str = include_str!("../resources/cgx_cheatsheet.md");
 
@@ -31,7 +31,6 @@ const MAX_DEPTH: usize = 8;
 /// Files screened in one run, counting a file again for every place that reads it.
 const MAX_SCANNED_FILES: usize = 1000;
 const DEFAULT_TIMEOUT_S: u64 = 300;
-const MAX_TIMEOUT_S: u64 = 3600;
 const TAIL_BYTES: u64 = 4096;
 const MAX_FILES_LISTED: usize = 200;
 const MAX_MESH_SUMMARIES: usize = 20;
@@ -373,14 +372,7 @@ struct Staged {
     before: HashMap<PathBuf, (u64, Option<SystemTime>)>,
 }
 
-fn validate_timeout(t: Option<u64>) -> Result<Duration, ToolError> {
-    match t.unwrap_or(DEFAULT_TIMEOUT_S) {
-        s @ 1..=MAX_TIMEOUT_S => Ok(Duration::from_secs(s)),
-        s => Err(ToolError::invalid(format!("timeout_s must be between 1 and {}, got {}", MAX_TIMEOUT_S, s))),
-    }
-}
-
-/// cgx puts the script name into a shell command on `exit` and `save` (`mv <name> ...`), so only
+// cgx puts the script name into a shell command on `exit` and `save` (`mv <name> ...`), so only
 /// plain names are accepted.
 fn safe_script_name(name: &str) -> bool {
     !name.is_empty()
@@ -420,26 +412,6 @@ fn screen(roots: &Roots, p: &CgxRunIn) -> Result<(String, Vec<u8>, PathBuf, Plan
     Ok((name, text, base, plan))
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// Create `<root>/.calculix-mcp/<tool>/<run_id>/` with a private `tmp/`.
-pub(crate) fn new_run_dir(root: &Path, tool: &str) -> Result<(String, PathBuf), ToolError> {
-    let base = root.join(".calculix-mcp").join(tool);
-    std::fs::create_dir_all(&base).map_err(ToolError::internal)?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    for salt in 0..100u32 {
-        let id = format!("g{}-{:04x}", now_secs(), (nanos ^ std::process::id()).wrapping_add(salt) & 0xffff);
-        let dir = base.join(&id);
-        if std::fs::create_dir(&dir).is_ok() {
-            std::fs::create_dir(dir.join("tmp")).map_err(ToolError::internal)?;
-            return Ok((id, dir));
-        }
-    }
-    Err(ToolError::internal(format!("could not allocate a {} run id", tool)))
-}
-
 /// Size and modification time of every file under `dir`, except the server's own files.
 fn snapshot(dir: &Path) -> HashMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut out = HashMap::new();
@@ -462,7 +434,7 @@ fn snapshot(dir: &Path) -> HashMap<PathBuf, (u64, Option<SystemTime>)> {
 }
 
 fn stage(roots: &Roots, p: CgxRunIn) -> Result<Staged, ToolError> {
-    let timeout = validate_timeout(p.timeout_s)?;
+    let timeout = runs::timeout(p.timeout_s, DEFAULT_TIMEOUT_S)?;
     let (name, text, _base, plan) = screen(roots, &p)?;
     let (run_id, run_dir) = new_run_dir(roots.first(), "cgx")?;
     std::fs::write(run_dir.join(&name), &text).map_err(ToolError::internal)?;
@@ -492,32 +464,6 @@ pub struct FileOut {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct SetOut {
-    /// Upper-case, as in the file (cgx prefixes N for node sets, E for element sets, S for surfaces)
-    pub name: String,
-    /// node | element | surface
-    pub kind: String,
-    /// Nodes, elements or element faces
-    pub size: usize,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct MeshSummary {
-    /// Relative to the server root
-    pub file: String,
-    pub nodes: usize,
-    pub elements: usize,
-    /// Element TYPE= label -> count
-    pub element_types: BTreeMap<String, usize>,
-    /// Null when the file has no nodes
-    pub bounding_box: Option<BBox>,
-    /// Node sets, element sets and element-face surfaces defined in the file, by name
-    pub sets: Vec<SetOut>,
-    /// Problems the reader found (at most 5)
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
 pub struct CgxRunOut {
     pub run_id: String,
     /// Relative to the server root; cgx's output is in stdout.log and stderr.log there
@@ -541,52 +487,6 @@ pub struct CgxRunOut {
     /// The last 4 KiB of cgx output (stdout, then stderr)
     pub output_tail: String,
     pub next: String,
-}
-
-pub(crate) fn summarize(roots: &Roots, path: &Path) -> MeshSummary {
-    let file = roots.display(path);
-    match read_inp_mesh(path) {
-        Err(e) => MeshSummary {
-            file,
-            nodes: 0,
-            elements: 0,
-            element_types: BTreeMap::new(),
-            bounding_box: None,
-            sets: Vec::new(),
-            warnings: vec![e.to_string()],
-        },
-        Ok(mesh) => {
-            let mut element_types = BTreeMap::new();
-            for t in &mesh.element_types {
-                *element_types.entry(t.clone()).or_insert(0usize) += 1;
-            }
-            let bounding_box = (!mesh.nodes.is_empty()).then(|| {
-                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                for n in &mesh.nodes {
-                    for (k, v) in [n.x, n.y, n.z].into_iter().enumerate() {
-                        lo[k] = lo[k].min(v);
-                        hi[k] = hi[k].max(v);
-                    }
-                }
-                BBox { min: lo, max: hi }
-            });
-            let mut sets: Vec<SetOut> = Vec::new();
-            for s in mesh.sets.values() {
-                if !s.node_ids.is_empty() {
-                    sets.push(SetOut { name: s.name.to_uppercase(), kind: "node".into(), size: s.node_ids.len() });
-                }
-                if !s.element_ids.is_empty() {
-                    sets.push(SetOut { name: s.name.to_uppercase(), kind: "element".into(), size: s.element_ids.len() });
-                }
-            }
-            for (name, faces) in &mesh.surfaces {
-                sets.push(SetOut { name: name.clone(), kind: "surface".into(), size: faces.len() });
-            }
-            sets.sort_by(|a, b| (&a.name, &a.kind).cmp(&(&b.name, &b.kind)));
-            let warnings = mesh.warnings.iter().take(5).map(|w| w.replace(&format!("{}/", roots.first().display()), "")).collect();
-            MeshSummary { file, nodes: mesh.nodes.len(), elements: mesh.elements.len(), element_types, bounding_box, sets, warnings }
-        }
-    }
 }
 
 /// Last `max` bytes of a file as text, and the file's full length.
@@ -713,21 +613,6 @@ fn report(roots: &Roots, s: &Staged, end: Ending) -> CgxRunOut {
 
 // ---------- running ----------
 
-/// Kills the run's process group if the tool call is dropped (client cancel, server shutdown).
-pub(crate) struct GroupGuard(pub(crate) Option<u32>);
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        kill_group(self.0);
-    }
-}
-
-enum Outcome {
-    Exited(std::io::Result<std::process::ExitStatus>),
-    TimedOut,
-    DiskQuota(u64, u64),
-}
-
 /// Run cgx on a staged directory and wait for it, killing its process group on timeout.
 async fn execute(cfg: &CgxConfig, s: &Staged) -> Ending {
     let started = Instant::now();
@@ -740,7 +625,7 @@ async fn execute(cfg: &CgxConfig, s: &Staged) -> Ending {
     };
     let mut cmd = isolated_command(&cfg.binary, &s.run_dir, &s.run_dir.join("tmp"), &[], &cfg.env_passthrough);
     cmd.arg("-bg").arg(&s.script_name).stdout(stdout).stderr(stderr);
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return Ending {
@@ -752,13 +637,8 @@ async fn execute(cfg: &CgxConfig, s: &Staged) -> Ending {
             }
         }
     };
-    let pid = child.id();
-    let _guard = GroupGuard(pid);
-    let outcome = tokio::select! {
-        status = child.wait() => Outcome::Exited(status),
-        _ = tokio::time::sleep(s.timeout) => Outcome::TimedOut,
-        (size, limit) = over_quota(s.run_dir.clone(), cfg.max_run_bytes, Duration::from_secs(2)) => Outcome::DiskQuota(size, limit),
-    };
+    let quota = over_quota(s.run_dir.clone(), cfg.max_run_bytes, Duration::from_secs(2));
+    let waited = runs::wait_or_stop(child, s.timeout, cfg.grace, quota).await;
     let ending = |status, failure, (exit_code, signal): (Option<i32>, Option<i32>)| Ending {
         status,
         failure,
@@ -766,8 +646,9 @@ async fn execute(cfg: &CgxConfig, s: &Staged) -> Ending {
         signal,
         elapsed: started.elapsed(),
     };
-    match outcome {
-        Outcome::Exited(Ok(status)) => {
+    let parts = |status: Option<std::process::ExitStatus>| status.map(exit_parts).unwrap_or((None, None));
+    match waited {
+        Waited::Exited(Ok(status)) => {
             let (code, signal) = exit_parts(status);
             let failure = match (code, signal) {
                 (_, Some(sig)) => Some(format!("SIGNAL: killed by signal {}", sig)),
@@ -776,18 +657,13 @@ async fn execute(cfg: &CgxConfig, s: &Staged) -> Ending {
             };
             ending(if failure.is_none() { "SUCCEEDED" } else { "FAILED" }, failure, (code, signal))
         }
-        Outcome::Exited(Err(e)) => ending("FAILED", Some(format!("SPAWN: wait failed: {}", e)), (None, None)),
-        Outcome::TimedOut | Outcome::DiskQuota(..) => {
-            let parts = terminate_group(&mut child, pid, cfg.grace).await.map(exit_parts).unwrap_or((None, None));
-            match outcome {
-                Outcome::DiskQuota(size, limit) => ending(
-                    "FAILED",
-                    Some(format!("DISK_QUOTA: run directory reached {} MiB, limit {} MiB", size >> 20, limit >> 20)),
-                    parts,
-                ),
-                _ => ending("TIMED_OUT", Some(format!("TIMEOUT: exceeded {} s", s.timeout.as_secs())), parts),
-            }
-        }
+        Waited::Exited(Err(e)) => ending("FAILED", Some(format!("SPAWN: wait failed: {}", e)), (None, None)),
+        Waited::Stopped((size, limit), status) => ending(
+            "FAILED",
+            Some(format!("DISK_QUOTA: run directory reached {} MiB, limit {} MiB", size >> 20, limit >> 20)),
+            parts(status),
+        ),
+        Waited::TimedOut(status) => ending("TIMED_OUT", Some(format!("TIMEOUT: exceeded {} s", s.timeout.as_secs())), parts(status)),
     }
 }
 
@@ -1058,10 +934,6 @@ mod tests {
         let (name, _, _, plan) = screen(&roots, &inline("read geo.fbl\n")).unwrap();
         assert_eq!((name.as_str(), plan.files.len()), ("script.fbd", 1));
 
-        assert_eq!(validate_timeout(None).unwrap(), Duration::from_secs(300));
-        assert_eq!(validate_timeout(Some(3600)).unwrap(), Duration::from_secs(3600));
-        assert_eq!(validate_timeout(Some(0)).unwrap_err().code, "INVALID_ARGUMENT");
-        assert_eq!(validate_timeout(Some(3601)).unwrap_err().code, "INVALID_ARGUMENT");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

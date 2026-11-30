@@ -25,6 +25,79 @@ pub struct BBox {
     pub max: [f64; 3],
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetOut {
+    /// Upper-case, as in the file (cgx prefixes N for node sets, E for element sets, S for surfaces)
+    pub name: String,
+    /// node | element | surface
+    pub kind: String,
+    /// Nodes, elements or element faces
+    pub size: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshSummary {
+    /// Relative to the server root
+    pub file: String,
+    pub nodes: usize,
+    pub elements: usize,
+    /// Element TYPE= label -> count
+    pub element_types: BTreeMap<String, usize>,
+    /// Null when the file has no nodes
+    pub bounding_box: Option<BBox>,
+    /// Node sets, element sets and element-face surfaces defined in the file, by name
+    pub sets: Vec<SetOut>,
+    /// Problems the reader found (at most 5)
+    pub warnings: Vec<String>,
+}
+
+/// What a mesh or include file holds: counts, element types, bounding box and sets.
+pub(crate) fn summarize(roots: &Roots, path: &Path) -> MeshSummary {
+    let file = roots.display(path);
+    match read_inp_mesh(path) {
+        Err(e) => MeshSummary {
+            file,
+            nodes: 0,
+            elements: 0,
+            element_types: BTreeMap::new(),
+            bounding_box: None,
+            sets: Vec::new(),
+            warnings: vec![e.to_string()],
+        },
+        Ok(mesh) => {
+            let mut element_types = BTreeMap::new();
+            for t in &mesh.element_types {
+                *element_types.entry(t.clone()).or_insert(0usize) += 1;
+            }
+            let bounding_box = (!mesh.nodes.is_empty()).then(|| {
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for n in &mesh.nodes {
+                    for (k, v) in [n.x, n.y, n.z].into_iter().enumerate() {
+                        lo[k] = lo[k].min(v);
+                        hi[k] = hi[k].max(v);
+                    }
+                }
+                BBox { min: lo, max: hi }
+            });
+            let mut sets: Vec<SetOut> = Vec::new();
+            for s in mesh.sets.values() {
+                if !s.node_ids.is_empty() {
+                    sets.push(SetOut { name: s.name.to_uppercase(), kind: "node".into(), size: s.node_ids.len() });
+                }
+                if !s.element_ids.is_empty() {
+                    sets.push(SetOut { name: s.name.to_uppercase(), kind: "element".into(), size: s.element_ids.len() });
+                }
+            }
+            for (name, faces) in &mesh.surfaces {
+                sets.push(SetOut { name: name.clone(), kind: "surface".into(), size: faces.len() });
+            }
+            sets.sort_by(|a, b| (&a.name, &a.kind).cmp(&(&b.name, &b.kind)));
+            let warnings = mesh.warnings.iter().take(5).map(|w| w.replace(&format!("{}/", roots.first().display()), "")).collect();
+            MeshSummary { file, nodes: mesh.nodes.len(), elements: mesh.elements.len(), element_types, bounding_box, sets, warnings }
+        }
+    }
+}
+
 fn read_deck(roots: &Roots, raw: &str) -> Result<(std::path::PathBuf, InpMesh, InpScan), ToolError> {
     let path = roots.existing(raw, &["inp"])?;
     let deck_err = |e: cgx_core::FrdError| ToolError::new("DECK_INVALID", format!("{}: {}", roots.display(&path), e));

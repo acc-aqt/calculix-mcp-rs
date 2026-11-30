@@ -7,20 +7,21 @@
 //! through OpenCASCADE and `gmsh -3` writes a `.msh` (4.1, ASCII). Gmsh runs as a separate process
 //! and is never linked. The `.msh` is converted by [`crate::gmsh_msh`].
 
-use crate::cgx_tools::{new_run_dir, summarize, GroupGuard, MeshSummary};
 use crate::error::ToolError;
 use crate::gmsh_msh;
-use crate::jobs::{exit_parts, isolated_command, terminate_group};
+use crate::jobs::{exit_parts, isolated_command};
+use crate::mesh_tools::{summarize, MeshSummary};
 use crate::occ_face::{self, Surface};
 use crate::paths::Roots;
+use crate::runs::{self, new_run_dir, Waited};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_S: u64 = 600;
-const MAX_TIMEOUT_S: u64 = 3600;
 const STEP_NAME: &str = "part.step";
 const GEO_NAME: &str = "mesh.geo";
 const MSH_NAME: &str = "mesh.msh";
@@ -123,14 +124,7 @@ fn sizes(p: &CadMeshIn) -> Result<(f64, f64, f64), ToolError> {
     Ok((size, min, max))
 }
 
-fn timeout(t: Option<u64>) -> Result<Duration, ToolError> {
-    match t.unwrap_or(DEFAULT_TIMEOUT_S) {
-        s @ 1..=MAX_TIMEOUT_S => Ok(Duration::from_secs(s)),
-        s => Err(ToolError::invalid(format!("timeout_s must be between 1 and {}, got {}", MAX_TIMEOUT_S, s))),
-    }
-}
-
-/// The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
+// The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
 /// the surface) and one for the volume, element sizes, second order (curved or straight-sided). For the face table it also writes each surface's area and
 /// centroid to `faces.txt` and each face alone (a copy, deleted again) to `face_<n>.brep`, which names its surface type.
 fn geo_script((size, min, max): (f64, f64, f64), straight_sided: bool) -> String {
@@ -233,27 +227,23 @@ async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path, timeout: Durat
     let log_err = log.try_clone().map_err(ToolError::internal)?;
     let mut cmd = isolated_command(&cfg.binary, run_dir, &run_dir.join("tmp"), &[], &cfg.env_passthrough);
     cmd.args(["-3", GEO_NAME, "-o", MSH_NAME]).stdout(log).stderr(log_err);
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| ToolError::new("GMSH_FAILED", format!("cannot start {}: {}", cfg.binary.display(), e)))?;
-    let pid = child.id();
-    let _guard = GroupGuard(pid);
-    tokio::select! {
-        status = child.wait() => match status.map(exit_parts) {
-            Ok((Some(0), None)) => Ok(()),
-            Ok((code, signal)) => Err(failed(roots, run_dir, match signal {
-                Some(sig) => format!("Gmsh was killed by signal {}", sig),
-                None => format!("Gmsh exited with {}", code.unwrap_or(-1)),
-            })),
-            Err(e) => Err(ToolError::internal(format!("waiting for Gmsh: {}", e))),
+    match runs::wait_or_stop(child, timeout, cfg.grace, std::future::pending::<Infallible>()).await {
+        Waited::Exited(Ok(status)) => match exit_parts(status) {
+            (Some(0), None) => Ok(()),
+            (_, Some(sig)) => Err(failed(roots, run_dir, format!("Gmsh was killed by signal {}", sig))),
+            (code, None) => Err(failed(roots, run_dir, format!("Gmsh exited with {}", code.unwrap_or(-1)))),
         },
-        _ = tokio::time::sleep(timeout) => {
-            terminate_group(&mut child, pid, cfg.grace).await;
-            Err(failed(roots, run_dir, format!("Gmsh did not finish within {} s", timeout.as_secs())).hint(format!(
+        Waited::Exited(Err(e)) => Err(ToolError::internal(format!("waiting for Gmsh: {}", e))),
+        Waited::Stopped(never, _) => match never {},
+        Waited::TimedOut(_) => Err(
+            failed(roots, run_dir, format!("Gmsh did not finish within {} s", timeout.as_secs())).hint(format!(
                 "Raise timeout_s or use a larger size. Gmsh's script and full log are in {}.",
                 roots.display(run_dir)
-            )))
-        }
+            )),
+        ),
     }
 }
 
@@ -370,7 +360,7 @@ pub async fn mesh(roots: Arc<Roots>, cfg: Option<Arc<GmshConfig>>, p: CadMeshIn)
         ToolError::new("TOOL_DISABLED", "no Gmsh binary is configured").hint("Start the server with --gmsh <absolute path to the gmsh binary>.")
     })?;
     let sizes = sizes(&p)?;
-    let timeout = timeout(p.timeout_s)?;
+    let timeout = runs::timeout(p.timeout_s, DEFAULT_TIMEOUT_S)?;
     let started = Instant::now();
     let r = roots.clone();
     let staged = tokio::task::spawn_blocking(move || stage(&r, &p, sizes)).await.map_err(ToolError::internal)??;
