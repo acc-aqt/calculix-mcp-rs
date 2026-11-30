@@ -60,6 +60,20 @@ pub struct CadMeshIn {
     /// Mesh.SecondOrderLinear). Use it when Gmsh warns of negative Jacobians on a thin curved part (default false)
     #[serde(default)]
     pub straight_sided: bool,
+    /// Cut the part along these planes before meshing and mesh only what is left, for a half or quarter symmetry model.
+    /// Each plane keeps the side its normal points away from. Whether the loads and the response are symmetric is the
+    /// modeller's call; cad_mesh does not check it. Face numbers differ from the uncut part: pick faces from this run's table
+    #[serde(default)]
+    pub cut_planes: Vec<CutPlane>,
+}
+
+/// A plane to cut the part along: the part on the side the normal points away from is kept.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CutPlane {
+    /// mm, any point on the plane
+    pub point: [f64; 3],
+    /// Points out of the kept part, towards the side that is removed; any length but zero
+    pub normal: [f64; 3],
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -86,6 +100,9 @@ pub struct FaceRow {
     pub name: String,
     /// plane | cylinder | cone | sphere | torus | other (OpenCASCADE's surface type)
     pub surface_type: String,
+    /// The face was made by one of cut_planes (only shown when true)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     /// mm^2, of the CAD face (OpenCASCADE)
     pub area: f64,
     /// mm, of the CAD face (OpenCASCADE)
@@ -131,11 +148,91 @@ fn sizes(p: &CadMeshIn) -> Result<Sizes, ToolError> {
     Ok(Sizes { size, min, max })
 }
 
+/// The cut planes with finite points and unit normals.
+fn cut_planes(p: &CadMeshIn) -> Result<Vec<CutPlane>, ToolError> {
+    let mut planes = Vec::new();
+    for (i, c) in p.cut_planes.iter().enumerate() {
+        let len = c.normal.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if !c.point.iter().all(|x| x.is_finite()) {
+            return Err(ToolError::invalid(format!(
+                "cut_planes[{}].point must be three finite numbers, got {:?}",
+                i, c.point
+            )));
+        }
+        if !(len.is_finite() && len > 1e-12) {
+            return Err(ToolError::invalid(format!(
+                "cut_planes[{}].normal must be a non-zero vector, got {:?}",
+                i, c.normal
+            )));
+        }
+        planes.push(CutPlane {
+            point: c.point,
+            normal: c.normal.map(|x| x / len),
+        });
+    }
+    Ok(planes)
+}
+
+/// The Gmsh lines that make a box filling the kept side of `plane` (local `-L <= z <= 0`, L from the part's bounding box) and
+/// keep the part's intersection with it, stopping with an error naming `cut_planes[i]` when nothing, all, or more than one
+/// solid is left.
+fn cut_script(i: usize, plane: &CutPlane) -> String {
+    let ([px, py, pz], n) = (plane.point, plane.normal);
+    let axis_aligned = n.iter().filter(|x| **x == 0.0).count() == 2;
+    let place_box = if axis_aligned {
+        let k = n.iter().position(|x| *x != 0.0).unwrap_or(2);
+        let mut origin = ["p[0]-L", "p[1]-L", "p[2]-L"].map(String::from);
+        let mut extent = ["2*L"; 3];
+        if n[k] < 0.0 {
+            origin[k] = format!("p[{}]", k);
+        }
+        extent[k] = "L";
+        format!(
+            "Box(b) = {{{}, {}, {}, {}, {}, {}}};\n",
+            origin[0], origin[1], origin[2], extent[0], extent[1], extent[2]
+        )
+    } else {
+        let angle = n[2].clamp(-1.0, 1.0).acos();
+        format!(
+            "Box(b) = {{-L, -L, -L, 2*L, 2*L, L}};\nRotate {{{{{:?}, {:?}, 0}}, {{0, 0, 0}}, {:?}}} {{ Volume{{b}}; }}\nTranslate {{p[0], p[1], p[2]}} {{ Volume{{b}}; }}\n",
+            -n[1], n[0], angle
+        )
+    };
+    format!(
+        r#"p[] = {{{px:?}, {py:?}, {pz:?}}};
+before = Mass Volume{{volumes[0]}};
+L = 1 + Sqrt((bb[3]-bb[0])^2 + (bb[4]-bb[1])^2 + (bb[5]-bb[2])^2) + Sqrt((p[0]-(bb[0]+bb[3])/2)^2 + (p[1]-(bb[1]+bb[4])/2)^2 + (p[2]-(bb[2]+bb[5])/2)^2);
+b = newv;
+{place_box}BooleanIntersection{{ Volume{{volumes[]}}; Delete; }}{{ Volume{{b}}; Delete; }}
+volumes[] = Volume{{:}};
+If (#volumes[] == 0)
+  Error("cut_planes[{i}] removes all of the part: it lies on the side the normal points to");
+  Exit;
+EndIf
+If (#volumes[] != 1)
+  Error("cut_planes[{i}] splits the part into %g solids; cad_mesh meshes exactly one solid", #volumes[]);
+  Exit;
+EndIf
+after = Mass Volume{{volumes[0]}};
+If (after > before * (1 - 1e-9))
+  Error("cut_planes[{i}] misses the part: all of it lies on the kept side, the one the normal points away from");
+  Exit;
+EndIf
+"#
+    )
+}
+
 // The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
 /// the surface) and one for the volume, element sizes, second order (curved or straight-sided). For the face table it also writes each surface's area and
 /// centroid to `faces.txt` and each face alone (a copy, deleted again) to `face_<n>.brep`, which names its surface type.
-fn geo_script(Sizes { size, min, max }: Sizes, straight_sided: bool) -> String {
+fn geo_script(Sizes { size, min, max }: Sizes, straight_sided: bool, planes: &[CutPlane]) -> String {
     let second_order_linear = u8::from(straight_sided);
+    let cuts = if planes.is_empty() {
+        String::new()
+    } else {
+        let each: String = planes.iter().enumerate().map(|(i, c)| cut_script(i, c)).collect();
+        format!("bb[] = BoundingBox Volume{{volumes[0]}};\n{}", each)
+    };
     format!(
         r#"SetFactory("OpenCASCADE");
 Geometry.OCCTargetUnit = "MM";
@@ -145,7 +242,7 @@ If (#volumes[] != 1)
   Error("the STEP file has %g solids; cad_mesh meshes exactly one solid", #volumes[]);
   Exit;
 EndIf
-Physical Volume(1) = {{volumes[]}};
+{cuts}Physical Volume(1) = {{volumes[]}};
 surfaces[] = Surface{{:}};
 For i In {{0:#surfaces[]-1}}
   Physical Surface(surfaces[i]) = {{surfaces[i]}};
@@ -180,9 +277,10 @@ struct Staged {
     output: PathBuf,
     header: String,
     straight_sided: bool,
+    cut_planes: Vec<CutPlane>,
 }
 
-fn stage(roots: &Roots, p: &CadMeshIn, sizes: Sizes) -> Result<Staged, ToolError> {
+fn stage(roots: &Roots, p: &CadMeshIn, sizes: Sizes, cut_planes: Vec<CutPlane>) -> Result<Staged, ToolError> {
     let step = roots.existing(&p.step_path, &["step", "stp"])?;
     let output = roots.creatable(&p.output_path, &["inp"])?;
     if output.exists() && !p.overwrite {
@@ -192,19 +290,26 @@ fn stage(roots: &Roots, p: &CadMeshIn, sizes: Sizes) -> Result<Staged, ToolError
     }
     let (_, run_dir) = new_run_dir(roots.first(), "gmsh")?;
     std::fs::copy(&step, run_dir.join(STEP_NAME)).map_err(|e| ToolError::internal(format!("copy {}: {}", roots.display(&step), e)))?;
-    std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes, p.straight_sided)).map_err(ToolError::internal)?;
-    let header = format!(
+    std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes, p.straight_sided, &cut_planes)).map_err(ToolError::internal)?;
+    let mut header = format!(
         "cad_mesh: {} meshed with Gmsh, size {} mm (min {}, max {}); coordinates in mm",
         roots.display(&step),
         sizes.size,
         sizes.min,
         sizes.max
     );
+    for c in &cut_planes {
+        header.push_str(&format!(
+            "; cut by the plane through {:?} with normal {:?}, kept behind the normal",
+            c.point, c.normal
+        ));
+    }
     Ok(Staged {
         run_dir,
         output,
         header,
         straight_sided: p.straight_sided,
+        cut_planes,
     })
 }
 
@@ -254,6 +359,15 @@ async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path, timeout: Durat
     }
 }
 
+/// Gmsh stopping on one of our cut-plane checks is a bad argument, not a Gmsh failure.
+fn refused_cut(e: ToolError) -> ToolError {
+    if e.code == "GMSH_FAILED" && e.message.contains("cut_planes[") {
+        ToolError { code: "INVALID_ARGUMENT", ..e }.hint("Check the plane's point and normal: the part is kept on the side the normal points away from.")
+    } else {
+        e
+    }
+}
+
 /// Convert the `.msh`, write the include file and summarise it.
 fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, ToolError> {
     let text = std::fs::read_to_string(s.run_dir.join(MSH_NAME)).map_err(|e| failed(roots, &s.run_dir, format!("Gmsh wrote no mesh: {}", e)))?;
@@ -261,7 +375,7 @@ fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, To
     let include = gmsh_msh::to_include(&msh, &s.header).map_err(|e| failed(roots, &s.run_dir, e))?;
     std::fs::write(&s.output, include).map_err(|e| ToolError::internal(format!("write {}: {}", roots.display(&s.output), e)))?;
     let mesh = summarize(roots, &s.output);
-    let faces = face_table(&s.run_dir, &s.output).map_err(|e| failed(roots, &s.run_dir, e))?;
+    let faces = face_table(&s.run_dir, &s.output, &s.cut_planes).map_err(|e| failed(roots, &s.run_dir, e))?;
     let next = format!(
         "Write a deck that includes {} (*INCLUDE, INPUT=...) with *MATERIAL and *SOLID SECTION, ELSET=Eall, then call mesh_check on the deck. Lengths are in mm.",
         mesh.file
@@ -317,6 +431,7 @@ fn face_row(m: &cgx_core::InpMesh, name: String, surface: Surface, area: f64, ce
     let nodes = m.sets.get(&format!("N_{}", name)).map_or(0, |s| s.node_ids.len());
     let mut row = FaceRow {
         surface_type: surface.kind().into(),
+        cut: false,
         area: rounded(area, 6),
         centroid,
         normal: None,
@@ -343,9 +458,16 @@ fn face_row(m: &cgx_core::InpMesh, name: String, surface: Surface, area: f64, ce
     row
 }
 
+/// A plane face with outward normal `normal` centred at `centroid` lies on the cut `plane`.
+fn made_by(plane: &CutPlane, normal: [f64; 3], centroid: [f64; 3]) -> bool {
+    let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f64>();
+    let offset = [0, 1, 2].map(|k| centroid[k] - plane.point[k]);
+    dot(normal, plane.normal) > 1.0 - 1e-6 && dot(offset, plane.normal).abs() < 1e-6
+}
+
 /// The face table: Gmsh's per-face area, centroid and BREP from the run directory, outward normals
 /// and node counts from the include file written.
-fn face_table(run_dir: &Path, include: &Path) -> Result<Vec<FaceRow>, String> {
+fn face_table(run_dir: &Path, include: &Path, cut_planes: &[CutPlane]) -> Result<Vec<FaceRow>, String> {
     let text = std::fs::read_to_string(run_dir.join(FACES_NAME)).map_err(|e| format!("Gmsh wrote no {}: {}", FACES_NAME, e))?;
     let m = cgx_core::read_inp_mesh(include).map_err(|e| format!("cannot read the written mesh: {}", e))?;
     let mut rows = Vec::new();
@@ -362,7 +484,9 @@ fn face_table(run_dir: &Path, include: &Path) -> Result<Vec<FaceRow>, String> {
         let brep_name = format!("face_{}.brep", tag);
         let brep = std::fs::read_to_string(run_dir.join(&brep_name)).map_err(|e| format!("Gmsh wrote no {}: {}", brep_name, e))?;
         let surface = occ_face::read(&brep).map_err(|e| format!("{}: {}", brep_name, e))?;
-        rows.push(face_row(&m, name, surface, area, [cx, cy, cz]));
+        let mut row = face_row(&m, name, surface, area, [cx, cy, cz]);
+        row.cut = row.normal.is_some_and(|n| cut_planes.iter().any(|c| made_by(c, n, [cx, cy, cz])));
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -373,11 +497,14 @@ pub async fn mesh(roots: Arc<Roots>, cfg: Option<Arc<GmshConfig>>, p: CadMeshIn)
         ToolError::new("TOOL_DISABLED", "no Gmsh binary is configured").hint("Start the server with --gmsh <absolute path to the gmsh binary>.")
     })?;
     let sizes = sizes(&p)?;
+    let planes = cut_planes(&p)?;
     let timeout = runs::timeout(p.timeout_s, DEFAULT_TIMEOUT_S)?;
     let started = Instant::now();
     let r = roots.clone();
-    let staged = tokio::task::spawn_blocking(move || stage(&r, &p, sizes)).await.map_err(ToolError::internal)??;
-    execute(&roots, &cfg, &staged.run_dir, timeout).await?;
+    let staged = tokio::task::spawn_blocking(move || stage(&r, &p, sizes, planes))
+        .await
+        .map_err(ToolError::internal)??;
+    execute(&roots, &cfg, &staged.run_dir, timeout).await.map_err(refused_cut)?;
     tokio::task::spawn_blocking(move || finish(&roots, &staged, started.elapsed()))
         .await
         .map_err(ToolError::internal)?
@@ -414,6 +541,7 @@ mod tests {
             overwrite: false,
             timeout_s: None,
             straight_sided: false,
+            cut_planes: Vec::new(),
         }
     }
 
@@ -929,6 +1057,70 @@ mod tests {
             include_str!("../tests/fixtures/uncut_size4.geo"),
             "the script cad_mesh wrote before cut_planes existed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mesh volume of a cad_mesh output, from mesh_check on a deck around it.
+    fn checked_volume(roots: &Roots, dir: &Path, include: &str) -> f64 {
+        let deck = format!(
+            "*INCLUDE, INPUT={}\n*MATERIAL, NAME=STEEL\n*ELASTIC\n210000, 0.3\n*SOLID SECTION, ELSET=Eall, MATERIAL=STEEL\n",
+            include
+        );
+        std::fs::write(dir.join("deck.inp"), deck).unwrap();
+        let c = check(roots, MeshCheckIn { path: "deck.inp".into() }).unwrap();
+        assert_eq!(c.verdict, "OK", "{}: {:?} {:?}", include, c.problems.items, c.notes);
+        assert_eq!(
+            (c.free_nodes.count, c.quality.non_positive_volume.count, c.parts.count),
+            (0, 0, 1),
+            "{}",
+            include
+        );
+        c.mass.volume
+    }
+
+    fn plane(point: [f64; 3], normal: [f64; 3]) -> CutPlane {
+        CutPlane { point, normal }
+    }
+
+    #[tokio::test]
+    async fn gmsh_one_cut_plane_keeps_the_half_behind_its_normal_and_lists_the_cut_face() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("half");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let full = mesh(roots.clone(), Some(cfg.clone()), input(4.0)).await.unwrap();
+        let full_volume = checked_volume(&roots, &dir, "block_hole.inp");
+        assert!(full.faces.iter().all(|f| !f.cut), "{:?}", full.faces);
+
+        // Mid-thickness, normal up: the bottom half (z <= 5) stays.
+        let half = CadMeshIn {
+            output_path: "half.inp".into(),
+            cut_planes: vec![plane([20.0, 15.0, 5.0], [0.0, 0.0, 2.0])],
+            ..input(4.0)
+        };
+        let out = mesh(roots.clone(), Some(cfg), half).await.unwrap();
+        let volume = checked_volume(&roots, &dir, "half.inp");
+        assert!((volume / full_volume - 0.5).abs() < 0.005, "half {} of full {}", volume, full_volume);
+        let bb = out.mesh.bounding_box.as_ref().unwrap();
+        assert!(close(&bb.min, &[0.0, 0.0, 0.0], 1e-9) && close(&bb.max, &[40.0, 30.0, 5.0], 1e-9), "{:?}", bb);
+
+        let cut: Vec<&FaceRow> = out.faces.iter().filter(|f| f.cut).collect();
+        assert_eq!(cut.len(), 1, "{:?}", out.faces);
+        let lid = 1200.0 - 16.0 * std::f64::consts::PI;
+        let f = cut[0];
+        assert_eq!(f.surface_type, "plane", "{:?}", f);
+        assert!(
+            close(&f.normal.unwrap(), &[0.0, 0.0, 1.0], 1e-9),
+            "the normal points out of the kept part: {:?}",
+            f
+        );
+        assert!((f.area - lid).abs() < 1e-6 * lid, "{:?}", f);
+        assert!(close(&f.centroid, &[20.0, 15.0, 5.0], 1e-6), "{:?}", f);
+        let sets: Vec<&str> = out.mesh.sets.iter().map(|s| s.name.as_str()).collect();
+        for set in [format!("N_{}", f.name), format!("S_{}", f.name)] {
+            assert!(sets.contains(&set.as_str()), "{} in {:?}", set, sets);
+        }
+        assert_eq!(out.faces.len(), 7, "bottom, cut face, four half sides, half hole: {:?}", out.faces);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
