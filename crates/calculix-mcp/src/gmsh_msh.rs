@@ -7,18 +7,25 @@ use std::collections::HashMap;
 
 /// Gmsh element type of the 10-node (second-order) tetrahedron.
 const GMSH_TET10: u32 = 11;
+/// Gmsh element type of the 6-node (second-order) triangle.
+const GMSH_TRI6: u32 = 9;
 /// Gmsh element types of other volume elements, which this conversion does not write.
 const GMSH_OTHER_VOLUMES: [(u32, &str); 4] = [(4, "4-node tetrahedra"), (5, "hexahedra"), (6, "prisms"), (7, "pyramids")];
 /// CalculiX C3D10 node k is Gmsh tet10 node `GMSH_TO_CCX_TET10[k]`. Both put the corners first and
 /// the mid-side nodes of edges 0-1, 1-2, 2-0, 0-3 next; the last two differ: CalculiX has edges 1-3
 /// then 2-3 (0-based), Gmsh has 3-2 then 3-1.
 const GMSH_TO_CCX_TET10: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 8];
+/// Corners (0-based) of the CalculiX tetrahedron faces S1-S4: 1-2-3, 1-2-4, 2-3-4, 1-3-4 (1-based).
+/// Gmsh and CalculiX share the corner order, so these index the Gmsh tet10 too.
+const TET_FACE_CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]];
 
 /// The elements of one entity block of `$Elements`: all of one type on one CAD entity.
 #[derive(Debug)]
 pub struct ElementBlock {
     /// 0 point, 1 curve, 2 surface, 3 volume
     pub dim: u8,
+    /// Tag of the CAD entity the elements lie on (for surfaces: the OpenCASCADE surface number)
+    pub entity: i32,
     /// Gmsh element type number (9: 6-node triangle, 11: 10-node tetrahedron)
     pub element_type: u32,
     /// (element tag, node tags in Gmsh order)
@@ -91,14 +98,19 @@ pub fn parse(text: &str) -> Result<Msh, String> {
     let (count, _total, _min, _max): (usize, usize, u64, u64) = (t.next()?, t.next()?, t.next()?, t.next()?);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let (dim, _entity, element_type, n): (u8, i32, u32, usize) = (t.next()?, t.next()?, t.next()?, t.next()?);
+        let (dim, entity, element_type, n): (u8, i32, u32, usize) = (t.next()?, t.next()?, t.next()?, t.next()?);
         let per = nodes_per_element(element_type).ok_or_else(|| format!("unknown Gmsh element type {}", element_type))?;
         let mut elements = Vec::with_capacity(n);
         for _ in 0..n {
             let tag = t.next()?;
             elements.push((tag, (0..per).map(|_| t.next()).collect::<Result<Vec<u64>, _>>()?));
         }
-        out.push(ElementBlock { dim, element_type, elements });
+        out.push(ElementBlock {
+            dim,
+            entity,
+            element_type,
+            elements,
+        });
     }
     Ok(Msh { nodes, blocks: out })
 }
@@ -121,6 +133,8 @@ fn nodes_per_element(element_type: u32) -> Option<usize> {
 
 /// The CalculiX include file: `*NODE` (NSET=Nall) with the nodes the tetrahedra use, then the
 /// 10-node tetrahedra as `*ELEMENT, TYPE=C3D10, ELSET=Eall`, numbered from 1 in file order.
+/// For each CAD surface n with boundary triangles, `*NSET, NSET=N_F<n>` lists the nodes of its
+/// triangles and `*SURFACE, NAME=S_F<n>, TYPE=ELEMENT` the tetrahedron faces (S1-S4) they cover.
 /// `header` becomes a `**` comment line at the top.
 pub fn to_include(msh: &Msh, header: &str) -> Result<String, String> {
     if let Some((_, what)) = GMSH_OTHER_VOLUMES
@@ -158,6 +172,51 @@ pub fn to_include(msh: &Msh, header: &str) -> Result<String, String> {
             text += &format!(", {}", nodes[g]);
         }
         text.push('\n');
+    }
+    text += &face_sets(msh, &tets)?;
+    Ok(text)
+}
+
+/// `N_F<n>` and `S_F<n>` for every CAD surface n, in surface order. A triangle is matched to the
+/// tetrahedron face with the same corner nodes; its orientation follows the CAD surface, so it is
+/// not used.
+fn face_sets(msh: &Msh, tets: &[&Vec<u64>]) -> Result<String, String> {
+    let key = |mut c: [u64; 3]| {
+        c.sort_unstable();
+        c
+    };
+    let mut tet_faces: HashMap<[u64; 3], (usize, usize)> = HashMap::with_capacity(tets.len() * 4);
+    for (k, nodes) in tets.iter().enumerate() {
+        for (f, [a, b, c]) in TET_FACE_CORNERS.iter().enumerate() {
+            tet_faces.insert(key([nodes[*a], nodes[*b], nodes[*c]]), (k + 1, f + 1));
+        }
+    }
+    let mut surfaces: Vec<&ElementBlock> = msh.blocks.iter().filter(|b| b.dim == 2 && b.element_type == GMSH_TRI6).collect();
+    surfaces.sort_by_key(|b| b.entity);
+
+    let mut text = String::new();
+    for block in surfaces {
+        let mut faces = Vec::with_capacity(block.elements.len());
+        let mut nodes = Vec::with_capacity(block.elements.len() * 6);
+        for (tag, tri) in &block.elements {
+            let face = tet_faces
+                .get(&key([tri[0], tri[1], tri[2]]))
+                .ok_or_else(|| format!("triangle {} on surface {} is not a face of any tetrahedron", tag, block.entity))?;
+            faces.push(*face);
+            nodes.extend_from_slice(tri);
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        faces.sort_unstable();
+        text += &format!("*NSET, NSET=N_F{}\n", block.entity);
+        for chunk in nodes.chunks(10) {
+            text += &chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            text.push('\n');
+        }
+        text += &format!("*SURFACE, NAME=S_F{}, TYPE=ELEMENT\n", block.entity);
+        for (element, face) in faces {
+            text += &format!("{}, S{}\n", element, face);
+        }
     }
     Ok(text)
 }
@@ -259,6 +318,37 @@ $EndElements
         assert_eq!(mesh.sets["EALL"].element_ids, [1]);
         let v = element_volume(&mesh, 0).unwrap();
         assert!((v - 1.0 / 6.0).abs() < 1e-12, "volume {}", v);
+    }
+
+    #[test]
+    fn a_boundary_triangle_becomes_an_element_face_surface_and_a_node_set_named_after_its_cad_surface() {
+        let text = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
+        assert!(text.contains("*NSET, NSET=N_F7\n1, 2, 3, 5, 6, 7\n"), "{}", text);
+        assert!(text.contains("*SURFACE, NAME=S_F7, TYPE=ELEMENT\n1, S1\n"), "{}", text);
+    }
+
+    #[test]
+    fn each_tet_face_is_matched_to_its_calculix_face_number_whatever_the_triangle_orientation() {
+        // The other three faces on surfaces 2, 3 and 11, two of them listed in reverse orientation.
+        let msh = ONE_TET10.replace(
+            "2 2 1 2\n2 7 9 1\n1 1 3 2 7 6 5\n3 1 11 1\n2 1 2",
+            "5 5 1 5\n2 7 9 1\n1 1 3 2 7 6 5\n2 3 9 1\n2 1 2 4 5 10 8\n2 11 9 1\n3 4 3 2 9 6 10\n2 2 9 1\n4 1 4 3 8 9 7\n3 1 11 1\n5 1 2",
+        );
+        let text = to_include(&parse(&msh).unwrap(), "test").unwrap();
+        let sets = &text[text.find("*NSET, NSET=N_F").unwrap()..];
+        assert_eq!(
+            sets,
+            "*NSET, NSET=N_F2\n1, 3, 4, 7, 8, 9\n*SURFACE, NAME=S_F2, TYPE=ELEMENT\n1, S4\n\
+             *NSET, NSET=N_F3\n1, 2, 4, 5, 8, 10\n*SURFACE, NAME=S_F3, TYPE=ELEMENT\n1, S2\n\
+             *NSET, NSET=N_F7\n1, 2, 3, 5, 6, 7\n*SURFACE, NAME=S_F7, TYPE=ELEMENT\n1, S1\n\
+             *NSET, NSET=N_F11\n2, 3, 4, 6, 9, 10\n*SURFACE, NAME=S_F11, TYPE=ELEMENT\n1, S3\n"
+        );
+    }
+
+    #[test]
+    fn a_triangle_that_is_no_tet_face_is_refused() {
+        let msh = ONE_TET10.replace("1 1 3 2 7 6 5", "1 1 3 9 7 6 5");
+        assert!(to_include(&parse(&msh).unwrap(), "test").unwrap_err().contains("triangle 1 on surface 7"));
     }
 
     #[test]
