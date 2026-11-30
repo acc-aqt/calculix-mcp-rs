@@ -909,4 +909,26 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The one run directory staged in `dir`.
+    fn staged_run_dir(dir: &Path) -> PathBuf {
+        let runs: Vec<PathBuf> = std::fs::read_dir(dir.join(".calculix-mcp/gmsh")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(runs.len(), 1, "{:?}", runs);
+        runs[0].clone()
+    }
+
+    #[tokio::test]
+    async fn without_cut_planes_the_gmsh_script_is_unchanged() {
+        let (dir, roots) = sandbox("uncut-script");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let cfg = fake_gmsh(&dir, "exit 1");
+        let _ = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        let script = std::fs::read_to_string(staged_run_dir(&dir).join(GEO_NAME)).unwrap();
+        assert_eq!(
+            script,
+            include_str!("../tests/fixtures/uncut_size4.geo"),
+            "the script cad_mesh wrote before cut_planes existed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
