@@ -124,6 +124,8 @@ cargo build -p calculix-mcp
 python3 crates/calculix-mcp/tests/smoke/drive.py /path/to/CalculiX
 ```
 
+When Gmsh is found (`$GMSH_BIN`, `PATH` or the usual install folders), the driver also meshes the block-with-hole fixture with `cad_mesh` and checks the mesh summary, the face sets and the face table; without Gmsh that part is skipped. `CALCULIX_MCP_BIN` points it at another build, for example `target/release/calculix-mcp`.
+
 Arguments are shown as the tool call; results are the server's structured output, shortened with `...`.
 
 ```text
