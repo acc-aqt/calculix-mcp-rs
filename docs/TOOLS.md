@@ -116,12 +116,25 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 
 **Try:** "Mesh `block_hole.step` with 4 mm elements into `block_hole.inp`."
 
-**You get:** `block_hole.inp` with 2358 nodes and 1198 C3D10 elements, box (0,0,0) to (40,30,10), sets `EALL` (1198) and `NALL` (2358), and a pair `N_F1`/`S_F1` to `N_F7`/`S_F7` for the six block faces and the hole wall, no Gmsh warnings. Gmsh's script, log and `.msh` stay under `.calculix-mcp/gmsh/<run>/`.
+**You get:** `block_hole.inp` with 2358 nodes and 1198 C3D10 elements, box (0,0,0) to (40,30,10), sets `EALL` (1198) and `NALL` (2358), and a pair `N_F1`/`S_F1` to `N_F7`/`S_F7` for the six block faces and the hole wall, no Gmsh warnings. Gmsh's script, log and `.msh` stay under `.calculix-mcp/gmsh/<run>/`. The response also holds a face table, one row per CAD face:
+
+| name | surface_type | area (mm²) | centroid (mm) | normal / axis, radius | nodes |
+|---|---|---|---|---|---|
+| F1 | plane | 300 | (0, 15, 5) | normal (-1, 0, 0) | 135 |
+| F2 | plane | 400 | (20, 0, 5) | normal (0, -1, 0) | 163 |
+| F3 | plane | 1149.734518 | (20, 15, 10) | normal (0, 0, 1) | 457 |
+| F4 | plane | 400 | (20, 30, 5) | normal (0, 1, 0) | 163 |
+| F5 | plane | 1149.734518 | (20, 15, 0) | normal (0, 0, -1) | 457 |
+| F6 | plane | 300 | (40, 15, 5) | normal (1, 0, 0) | 135 |
+| F7 | cylinder | 251.327412 | (20, 15, 5) | axis through (20, 15, 5) along (0, 0, 1), radius 4 | 130 |
+
+Read it to turn a user's words into set names: "fix the left end" is the plane with normal (-1, 0, 0), so `*BOUNDARY` on `N_F1`; "pressure on the bolt hole" is the cylinder of radius 4, so `*DLOAD` on `S_F7`; "the top face" is the plane with normal (0, 0, 1) at the largest z, `S_F3`. At size 2 the same rows come back with more nodes (413, 547, 1513, 547, 1513, 417, 366); the names, types, areas and centroids do not change.
 
 **Good to know:**
 - Lengths are in mm: Gmsh converts the STEP file's unit to mm. Sizes (`size`, optional `min_size` and `max_size`) are in mm too.
 - Wrap the file in a deck with `*INCLUDE`, a `*MATERIAL` and `*SOLID SECTION, ELSET=Eall`, then run `mesh_check` on the deck.
 - Face sets: CAD face n (the OpenCASCADE surface number of the STEP part) gets node set `N_F<n>` (every node on the face, mid-side nodes too) and element-face surface `S_F<n>` (`*SURFACE, TYPE=ELEMENT`, one `element, S1`-`S4` line per tetrahedron face on it). Use `N_F<n>` in `*BOUNDARY`, `S_F<n>` in `*DLOAD` (pressure) or as a contact surface. The numbers come from the STEP file, not the mesh.
+- Face table: `surface_type` (plane, cylinder, cone, sphere, torus, other) is OpenCASCADE's type for the face, read from the face's BREP that Gmsh saves; a B-spline face that happens to be flat is `other`. `area` and `centroid` are OpenCASCADE's exact values for the CAD face (Gmsh's `Mass` and `CenterOfMass`), not mesh sums. `normal` (planes only) points out of the part and is the area-weighted mean of the outward normals of the mesh faces in `S_F<n>`. `axis` and `radius` (cylinders only) come from OpenCASCADE; the axis point is the one nearest the centroid and its direction's sign is arbitrary. `nodes` counts `N_F<n>`. Values are rounded to 1e-6 (unit vectors to 1e-9). The table is in the response only, not saved; call the tool again to get it back.
 - Gmsh is a separate program, started per call and never linked into the server.
 - The STEP file must hold exactly one solid; otherwise Gmsh stops with "the STEP file has 2 solids; cad_mesh meshes exactly one solid" (`GMSH_FAILED`). An unreadable file, a failed mesh or a crash comes back as `GMSH_FAILED` with Gmsh's `Error` lines.
 - An existing output file is refused (`RESULTS_EXIST`) unless you pass `overwrite: true`.
