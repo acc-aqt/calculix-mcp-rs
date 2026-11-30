@@ -97,6 +97,10 @@ pub struct CadMeshOut {
     pub next: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
 /// A CAD face: its surface type from OpenCASCADE and where it is.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FaceRow {
@@ -105,7 +109,7 @@ pub struct FaceRow {
     /// plane | cylinder | cone | sphere | torus | other (OpenCASCADE's surface type)
     pub surface_type: String,
     /// The face was made by one of cut_planes (only shown when true)
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "is_false")]
     pub cut: bool,
     /// mm^2, of the CAD face (OpenCASCADE)
     pub area: f64,
