@@ -55,6 +55,10 @@ pub struct CadMeshIn {
     pub overwrite: bool,
     /// Stop Gmsh after this many seconds (default 600, max 3600)
     pub timeout_s: Option<u64>,
+    /// Straight-sided C3D10: mid-side nodes at edge midpoints instead of on the curved CAD surface (Gmsh's
+    /// Mesh.SecondOrderLinear). Use it when Gmsh warns of negative Jacobians on a thin curved part (default false)
+    #[serde(default)]
+    pub straight_sided: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -67,6 +71,9 @@ pub struct CadMeshOut {
     pub faces: Vec<FaceRow>,
     /// Gmsh's warning lines (at most 20)
     pub gmsh_warnings: Vec<String>,
+    /// What to do about the warnings, when Gmsh reports elements with a negative Jacobian
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     pub elapsed_s: f64,
     pub next: String,
 }
@@ -124,9 +131,10 @@ fn timeout(t: Option<u64>) -> Result<Duration, ToolError> {
 }
 
 /// The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
-/// the surface) and one for the volume, element sizes, second order. For the face table it also writes each surface's area and
+/// the surface) and one for the volume, element sizes, second order (curved or straight-sided). For the face table it also writes each surface's area and
 /// centroid to `faces.txt` and each face alone (a copy, deleted again) to `face_<n>.brep`, which names its surface type.
-fn geo_script((size, min, max): (f64, f64, f64)) -> String {
+fn geo_script((size, min, max): (f64, f64, f64), straight_sided: bool) -> String {
+    let second_order_linear = u8::from(straight_sided);
     format!(
         r#"SetFactory("OpenCASCADE");
 Geometry.OCCTargetUnit = "MM";
@@ -158,6 +166,7 @@ MeshSize{{ PointsOf{{ Volume{{:}}; }} }} = {size};
 Mesh.MeshSizeMin = {min};
 Mesh.MeshSizeMax = {max};
 Mesh.ElementOrder = 2;
+Mesh.SecondOrderLinear = {second_order_linear};
 Mesh.Binary = 0;
 Mesh.MshFileVersion = 4.1;
 "#
@@ -169,6 +178,7 @@ struct Staged {
     run_dir: PathBuf,
     output: PathBuf,
     header: String,
+    straight_sided: bool,
 }
 
 fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged, ToolError> {
@@ -181,7 +191,7 @@ fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged,
     }
     let (_, run_dir) = new_run_dir(roots.first(), "gmsh")?;
     std::fs::copy(&step, run_dir.join(STEP_NAME)).map_err(|e| ToolError::internal(format!("copy {}: {}", roots.display(&step), e)))?;
-    std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes)).map_err(ToolError::internal)?;
+    std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes, p.straight_sided)).map_err(ToolError::internal)?;
     let header = format!(
         "cad_mesh: {} meshed with Gmsh, size {} mm (min {}, max {}); coordinates in mm",
         roots.display(&step),
@@ -189,7 +199,12 @@ fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged,
         sizes.1,
         sizes.2
     );
-    Ok(Staged { run_dir, output, header })
+    Ok(Staged {
+        run_dir,
+        output,
+        header,
+        straight_sided: p.straight_sided,
+    })
 }
 
 /// Gmsh log lines that start with `prefix` ("Warning" or "Error").
@@ -254,13 +269,34 @@ fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, To
         "Write a deck that includes {} (*INCLUDE, INPUT=...) with *MATERIAL and *SOLID SECTION, ELSET=Eall, then call mesh_check on the deck. Lengths are in mm.",
         mesh.file
     );
+    let gmsh_warnings = log_lines(&s.run_dir, "Warning");
+    let hint = jacobian_hint(&gmsh_warnings, s.straight_sided);
     Ok(CadMeshOut {
         run_dir: roots.display(&s.run_dir),
         mesh,
         faces,
-        gmsh_warnings: log_lines(&s.run_dir, "Warning"),
+        gmsh_warnings,
+        hint,
         elapsed_s: (elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
         next,
+    })
+}
+
+/// Gmsh warns "N elements with jac. < 0" when curved mid-side nodes fold an element; ccx may then stop with a nonpositive Jacobian.
+fn jacobian_hint(warnings: &[String], straight_sided: bool) -> Option<String> {
+    let negative = |w: &String| {
+        let w = w.to_lowercase();
+        w.contains("jac") && (w.contains("< 0") || w.contains("negative") || w.contains("invalid"))
+    };
+    if !warnings.iter().any(negative) {
+        return None;
+    }
+    Some(if straight_sided {
+        "Gmsh reports elements with a negative Jacobian although they are straight-sided; try a smaller size.".into()
+    } else {
+        "Gmsh reports curved elements with a negative Jacobian, which ccx may reject (nonpositive jacobian). Re-run with straight_sided=true \
+         (mid-side nodes at edge midpoints; overwrite=true to replace this file), or try another size."
+            .into()
     })
 }
 
@@ -374,6 +410,7 @@ mod tests {
             max_size: None,
             overwrite: false,
             timeout_s: None,
+            straight_sided: false,
         }
     }
 
@@ -627,6 +664,73 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Largest distance (mm) of a C3D10 mid-side node from the midpoint of its edge's corners, over the elements of `file`.
+    fn largest_mid_node_offset(file: &Path) -> f64 {
+        let m = cgx_core::read_inp_mesh(file).unwrap();
+        // CalculiX C3D10, 0-based: nodes 4-9 sit on edges 0-1, 1-2, 2-0, 0-3, 1-3, 2-3.
+        let edges = [(4, 0, 1), (5, 1, 2), (6, 2, 0), (7, 0, 3), (8, 1, 3), (9, 2, 3)];
+        let mut worst: f64 = 0.0;
+        for e in &m.elements {
+            let xyz = |k: usize| {
+                let n = &m.nodes[m.node_index[&e.nodes[k]]];
+                [n.x, n.y, n.z]
+            };
+            for (mid, a, b) in edges {
+                let (p, q, r) = (xyz(a), xyz(b), xyz(mid));
+                let d = (0..3).map(|k| (r[k] - (p[k] + q[k]) / 2.0).powi(2)).sum::<f64>().sqrt();
+                worst = worst.max(d);
+            }
+        }
+        worst
+    }
+
+    #[tokio::test]
+    async fn gmsh_straight_sided_puts_every_mid_side_node_on_its_edge_midpoint() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("straight");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let curved = mesh(roots.clone(), Some(cfg.clone()), input(4.0)).await.unwrap();
+        let straight = CadMeshIn {
+            output_path: "straight.inp".into(),
+            straight_sided: true,
+            ..input(4.0)
+        };
+        let straight = mesh(roots, Some(cfg), straight).await.unwrap();
+        assert_eq!(straight.mesh.nodes, curved.mesh.nodes);
+
+        // A 4 mm edge on the R4 hole wall bulges about 0.5 mm when its mid-side node sits on the cylinder.
+        let bulge = largest_mid_node_offset(&dir.join("block_hole.inp"));
+        assert!(bulge > 0.1, "curved by default: largest offset {} mm", bulge);
+        let offset = largest_mid_node_offset(&dir.join("straight.inp"));
+        assert!(offset < 1e-9, "straight-sided: largest offset {} mm", offset);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_negative_jacobian_warnings_get_a_hint_that_names_straight_sided() {
+        let Some(real) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("jacobian");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        // Gmsh itself, then the warning it gives for the lens cap at size 2.
+        let warning = "Warning : Volume mesh: worst distortion = -0.872443 (avg = 0.947708, 86 elements with jac. < 0)";
+        let cfg = fake_gmsh(&dir, &format!("'{}' \"$@\" && echo '{}'", real.binary.display(), warning));
+
+        let plain = mesh(roots.clone(), Some(real), input(4.0)).await.unwrap();
+        assert!(plain.hint.is_none(), "no Jacobian warning, no hint: {:?}", plain.hint);
+
+        let warned = CadMeshIn {
+            output_path: "warned.inp".into(),
+            ..input(4.0)
+        };
+        let out = mesh(roots, Some(cfg), warned).await.unwrap();
+        assert!(out.gmsh_warnings.iter().any(|w| w.contains("jac. < 0")), "{:?}", out.gmsh_warnings);
+        let hint = out.hint.expect("a hint");
+        assert!(hint.contains("straight_sided=true"), "{}", hint);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

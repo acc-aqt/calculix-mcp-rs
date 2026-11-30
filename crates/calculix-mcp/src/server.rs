@@ -132,7 +132,7 @@ impl CalculixServer {
 
     #[tool(
         name = "cad_mesh",
-        description = "Mesh one solid STEP part with Gmsh into a CalculiX include file: *NODE plus 10-node tetrahedra (C3D10) in ELSET Eall, at a target element size in mm. Returns node and element counts, the sets written and Gmsh's warnings. Wrap the file in a deck with *INCLUDE and check it with mesh_check.",
+        description = "Mesh one solid STEP part with Gmsh into a CalculiX include file: *NODE plus 10-node tetrahedra (C3D10) in ELSET Eall, at a target element size in mm. Returns node and element counts, the sets written and Gmsh's warnings; if Gmsh warns of negative Jacobians, re-run with straight_sided=true. Wrap the file in a deck with *INCLUDE and check it with mesh_check.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     async fn cad_mesh(&self, Parameters(p): Parameters<cad_tools::CadMeshIn>) -> Result<Json<cad_tools::CadMeshOut>, ToolError> {
