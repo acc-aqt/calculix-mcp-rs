@@ -123,6 +123,9 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 - Wrap the file in a deck with `*INCLUDE`, a `*MATERIAL` and `*SOLID SECTION, ELSET=Eall`, then run `mesh_check` on the deck.
 - Face sets: CAD face n (the OpenCASCADE surface number of the STEP part) gets node set `N_F<n>` (every node on the face, mid-side nodes too) and element-face surface `S_F<n>` (`*SURFACE, TYPE=ELEMENT`, one `element, S1`-`S4` line per tetrahedron face on it). Use `N_F<n>` in `*BOUNDARY`, `S_F<n>` in `*DLOAD` (pressure) or as a contact surface. The numbers come from the STEP file, not the mesh.
 - Gmsh is a separate program, started per call and never linked into the server.
+- The STEP file must hold exactly one solid; otherwise Gmsh stops with "the STEP file has 2 solids; cad_mesh meshes exactly one solid" (`GMSH_FAILED`). An unreadable file, a failed mesh or a crash comes back as `GMSH_FAILED` with Gmsh's `Error` lines.
+- An existing output file is refused (`RESULTS_EXIST`) unless you pass `overwrite: true`.
+- Gmsh is stopped after `timeout_s` (default 600 s, at most 3600 s).
 
 ## Mesh checks and selections
 

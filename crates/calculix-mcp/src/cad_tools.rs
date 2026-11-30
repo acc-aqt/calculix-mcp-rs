@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_TIMEOUT_S: u64 = 600;
+const MAX_TIMEOUT_S: u64 = 3600;
 const STEP_NAME: &str = "part.step";
 const GEO_NAME: &str = "mesh.geo";
 const MSH_NAME: &str = "mesh.msh";
@@ -46,6 +47,11 @@ pub struct CadMeshIn {
     pub min_size: Option<f64>,
     /// Largest element size in mm (default: size)
     pub max_size: Option<f64>,
+    /// Replace an existing output file (default false)
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Stop Gmsh after this many seconds (default 600, max 3600)
+    pub timeout_s: Option<u64>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -75,7 +81,14 @@ fn sizes(p: &CadMeshIn) -> Result<(f64, f64, f64), ToolError> {
     Ok((size, min, max))
 }
 
-/// The Gmsh script: load the STEP file in mm, one physical group per CAD surface (numbered as
+fn timeout(t: Option<u64>) -> Result<Duration, ToolError> {
+    match t.unwrap_or(DEFAULT_TIMEOUT_S) {
+        s @ 1..=MAX_TIMEOUT_S => Ok(Duration::from_secs(s)),
+        s => Err(ToolError::invalid(format!("timeout_s must be between 1 and {}, got {}", MAX_TIMEOUT_S, s))),
+    }
+}
+
+/// The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
 /// the surface) and one for the volume, element sizes, second order.
 fn geo_script((size, min, max): (f64, f64, f64)) -> String {
     format!(
@@ -83,6 +96,10 @@ fn geo_script((size, min, max): (f64, f64, f64)) -> String {
 Geometry.OCCTargetUnit = "MM";
 Merge "{STEP_NAME}";
 volumes[] = Volume{{:}};
+If (#volumes[] != 1)
+  Error("the STEP file has %g solids; cad_mesh meshes exactly one solid", #volumes[]);
+  Exit;
+EndIf
 Physical Volume(1) = {{volumes[]}};
 surfaces[] = Surface{{:}};
 For i In {{0:#surfaces[]-1}}
@@ -107,6 +124,11 @@ struct Staged {
 fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged, ToolError> {
     let step = roots.existing(&p.step_path, &["step", "stp"])?;
     let output = roots.creatable(&p.output_path, &["inp"])?;
+    if output.exists() && !p.overwrite {
+        return Err(
+            ToolError::new("RESULTS_EXIST", format!("{} already exists", roots.display(&output))).hint("Pass overwrite=true or choose another output_path.")
+        );
+    }
     let (_, run_dir) = new_run_dir(roots.first(), "gmsh")?;
     std::fs::copy(&step, run_dir.join(STEP_NAME)).map_err(|e| ToolError::internal(format!("copy {}: {}", roots.display(&step), e)))?;
     std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes)).map_err(ToolError::internal)?;
@@ -141,7 +163,7 @@ fn failed(roots: &Roots, run_dir: &Path, why: String) -> ToolError {
 }
 
 /// Run `gmsh -3` on the staged script and wait for it, killing its process group on timeout.
-async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path) -> Result<(), ToolError> {
+async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path, timeout: Duration) -> Result<(), ToolError> {
     let log = std::fs::File::create(run_dir.join("gmsh.log")).map_err(ToolError::internal)?;
     let log_err = log.try_clone().map_err(ToolError::internal)?;
     let mut cmd = isolated_command(&cfg.binary, run_dir, &run_dir.join("tmp"), &[], &cfg.env_passthrough);
@@ -160,9 +182,12 @@ async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path) -> Result<(), 
             })),
             Err(e) => Err(ToolError::internal(format!("waiting for Gmsh: {}", e))),
         },
-        _ = tokio::time::sleep(TIMEOUT) => {
+        _ = tokio::time::sleep(timeout) => {
             terminate_group(&mut child, pid, cfg.grace).await;
-            Err(failed(roots, run_dir, format!("Gmsh did not finish within {} s", TIMEOUT.as_secs())))
+            Err(failed(roots, run_dir, format!("Gmsh did not finish within {} s", timeout.as_secs())).hint(format!(
+                "Raise timeout_s or use a larger size. Gmsh's script and full log are in {}.",
+                roots.display(run_dir)
+            )))
         }
     }
 }
@@ -193,10 +218,11 @@ pub async fn mesh(roots: Arc<Roots>, cfg: Option<Arc<GmshConfig>>, p: CadMeshIn)
         ToolError::new("TOOL_DISABLED", "no Gmsh binary is configured").hint("Start the server with --gmsh <absolute path to the gmsh binary>.")
     })?;
     let sizes = sizes(&p)?;
+    let timeout = timeout(p.timeout_s)?;
     let started = Instant::now();
     let r = roots.clone();
     let staged = tokio::task::spawn_blocking(move || stage(&r, &p, sizes)).await.map_err(ToolError::internal)??;
-    execute(&roots, &cfg, &staged.run_dir).await?;
+    execute(&roots, &cfg, &staged.run_dir, timeout).await?;
     tokio::task::spawn_blocking(move || finish(&roots, &staged, started.elapsed()))
         .await
         .map_err(ToolError::internal)?
@@ -209,6 +235,8 @@ mod tests {
     use std::path::Path;
 
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/block_hole.step");
+    /// Two separate 10 mm cubes.
+    const TWO_SOLIDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/two_blocks.step");
     /// 40 x 30 x 10 mm block minus a 4 mm radius hole through its 10 mm thickness.
     const CAD_VOLUME: f64 = 12000.0 - 160.0 * std::f64::consts::PI;
 
@@ -228,7 +256,22 @@ mod tests {
             size,
             min_size: None,
             max_size: None,
+            overwrite: false,
+            timeout_s: None,
         }
+    }
+
+    /// A stand-in for Gmsh: a shell script with this body.
+    fn fake_gmsh(dir: &Path, body: &str) -> Arc<GmshConfig> {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = dir.join("fake-gmsh.sh");
+        std::fs::write(&binary, format!("#!/bin/sh\n{}\n", body)).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Arc::new(GmshConfig {
+            binary,
+            env_passthrough: Vec::new(),
+            grace: Duration::from_millis(200),
+        })
     }
 
     /// `$GMSH_BIN`, else `gmsh` on the PATH or in the usual install folders. Tests skip without it.
@@ -361,5 +404,178 @@ mod tests {
         let exterior: Vec<(u32, u8)> = cgx_core::exterior_faces(&m).iter().map(|f| (f.element, f.face)).collect();
         assert_eq!(covered, exterior);
         let _ = std::fs::remove_dir_all(Path::new(&dir));
+    }
+
+    #[tokio::test]
+    async fn an_existing_output_is_refused_unless_overwrite_is_set() {
+        let (dir, roots) = sandbox("exists");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        std::fs::write(dir.join("block_hole.inp"), "** keep me\n").unwrap();
+        let cfg = fake_gmsh(&dir, "exit 1");
+        let e = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "RESULTS_EXIST", "{}", e.message);
+        assert!(e.message.contains("block_hole.inp"), "{}", e.message);
+        assert!(e.hint.unwrap().contains("overwrite=true"));
+        assert_eq!(std::fs::read_to_string(dir.join("block_hole.inp")).unwrap(), "** keep me\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_overwrite_true_replaces_an_existing_output() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("overwrite");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        std::fs::write(dir.join("block_hole.inp"), "** old\n").unwrap();
+        let out = mesh(Arc::new(roots), Some(cfg), CadMeshIn { overwrite: true, ..input(4.0) }).await.unwrap();
+        assert!(out.mesh.elements > 100);
+        assert!(!std::fs::read_to_string(dir.join("block_hole.inp")).unwrap().contains("** old"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_more_than_one_solid_is_refused_with_the_solid_count() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("solids");
+        std::fs::copy(TWO_SOLIDS, dir.join("two_blocks.step")).unwrap();
+        let p = CadMeshIn {
+            step_path: "two_blocks.step".into(),
+            output_path: "two_blocks.inp".into(),
+            ..input(4.0)
+        };
+        let e = mesh(Arc::new(roots), Some(cfg), p).await.unwrap_err();
+        assert_eq!(e.code, "GMSH_FAILED", "{}", e.message);
+        assert!(e.message.contains("2 solids"), "{}", e.message);
+        assert!(!dir.join("two_blocks.inp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_an_unreadable_step_file_returns_gmsh_message() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("unreadable");
+        std::fs::write(dir.join("block_hole.step"), "this is not a STEP file\n").unwrap();
+        let e = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "GMSH_FAILED", "{}", e.message);
+        assert!(e.message.contains("Could not read file"), "Gmsh's own message: {}", e.message);
+        assert!(e.hint.unwrap().contains("gmsh"), "the hint points at the run directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_non_step_input_is_refused_before_gmsh_runs() {
+        let (dir, roots) = sandbox("missing");
+        let roots = Arc::new(roots);
+        let cfg = fake_gmsh(&dir, "touch ran; exit 1");
+        let e = mesh(roots.clone(), Some(cfg.clone()), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "FILE_NOT_FOUND", "{}", e.message);
+        std::fs::write(dir.join("part.iges"), "").unwrap();
+        let e = mesh(
+            roots,
+            Some(cfg),
+            CadMeshIn {
+                step_path: "part.iges".into(),
+                ..input(4.0)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, "BAD_EXTENSION", "{}", e.message);
+        assert!(!dir.join(".calculix-mcp").exists(), "no Gmsh run was staged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn paths_outside_the_models_folder_are_refused() {
+        let (dir, roots) = sandbox("outside");
+        let (other, _) = sandbox("outside-other");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        std::fs::copy(FIXTURE, other.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let cfg = fake_gmsh(&dir, "exit 1");
+        let outside_step = other.join("block_hole.step").display().to_string();
+        let outside_out = other.join("out.inp").display().to_string();
+        let relative_step = format!("../{}/block_hole.step", other.file_name().unwrap().to_string_lossy());
+        for p in [
+            CadMeshIn {
+                step_path: outside_step,
+                ..input(4.0)
+            },
+            CadMeshIn {
+                step_path: relative_step,
+                ..input(4.0)
+            },
+            CadMeshIn {
+                output_path: outside_out,
+                ..input(4.0)
+            },
+            CadMeshIn {
+                output_path: "../out.inp".into(),
+                ..input(4.0)
+            },
+        ] {
+            let what = format!("{} -> {}", p.step_path, p.output_path);
+            let e = mesh(roots.clone(), Some(cfg.clone()), p).await.unwrap_err();
+            assert_eq!(e.code, "PATH_OUTSIDE_ROOTS", "{}: {}", what, e.message);
+        }
+        assert!(!other.join("out.inp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_gmsh_is_stopped_at_the_timeout() {
+        let (dir, roots) = sandbox("hang");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let cfg = fake_gmsh(&dir, "echo 'Info    : meshing forever'; exec sleep 60");
+        let started = Instant::now();
+        let e = mesh(
+            Arc::new(roots),
+            Some(cfg),
+            CadMeshIn {
+                timeout_s: Some(1),
+                ..input(4.0)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, "GMSH_FAILED", "{}", e.message);
+        assert!(e.message.contains("did not finish within 1 s"), "{}", e.message);
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        assert!(!dir.join("block_hole.inp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_crashing_gmsh_is_reported_with_its_error_lines() {
+        let (dir, roots) = sandbox("crash");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let cfg = fake_gmsh(&dir, "echo 'Error   : out of memory'; kill -SEGV $$");
+        let e = mesh(Arc::new(roots), Some(cfg), input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "GMSH_FAILED", "{}", e.message);
+        assert!(e.message.contains("signal 11"), "{}", e.message);
+        assert!(e.message.contains("out of memory"), "{}", e.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn timeout_s_out_of_range_is_invalid() {
+        let (dir, roots) = sandbox("timeout-range");
+        let roots = Arc::new(roots);
+        let cfg = fake_gmsh(&dir, "exit 1");
+        for t in [0, 3601] {
+            let e = mesh(
+                roots.clone(),
+                Some(cfg.clone()),
+                CadMeshIn {
+                    timeout_s: Some(t),
+                    ..input(4.0)
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.code, "INVALID_ARGUMENT", "{}", e.message);
+            assert!(e.message.contains("timeout_s"), "{}", e.message);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
