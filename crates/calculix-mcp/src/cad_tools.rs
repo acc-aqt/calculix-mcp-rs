@@ -571,6 +571,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gmsh_remeshing_at_another_size_keeps_every_face_name_on_the_same_geometry() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("remesh");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let mut runs = Vec::new();
+        for (size, output) in [(4.0, "coarse.inp"), (2.0, "fine.inp")] {
+            let p = CadMeshIn {
+                output_path: output.into(),
+                ..input(size)
+            };
+            let out = mesh(roots.clone(), Some(cfg.clone()), p).await.unwrap();
+            let m = cgx_core::read_inp_mesh(&dir.join(output)).unwrap();
+            runs.push((out, m));
+        }
+        let [(coarse, coarse_mesh), (fine, fine_mesh)] = &runs[..] else {
+            unreachable!()
+        };
+        assert!(fine.mesh.nodes > 3 * coarse.mesh.nodes, "{} vs {} nodes", fine.mesh.nodes, coarse.mesh.nodes);
+        assert_eq!(coarse.faces.len(), 7);
+        assert_eq!(
+            coarse.faces.iter().map(|f| &f.name).collect::<Vec<_>>(),
+            fine.faces.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+
+        // The mesh faces of S_F<n>: their total area and area-weighted centroid (flat faces between corner nodes, so a curved
+        // face meshes a little smaller: -2 % on the hole at size 4).
+        let meshed = |m: &cgx_core::InpMesh, name: &str| {
+            let faces = cgx_core::faces_of_surface(m, &format!("S_{}", name)).unwrap();
+            let area: f64 = faces.iter().map(|f| f.area).sum();
+            let centroid = [0, 1, 2].map(|k| faces.iter().map(|f| f.area * f.centroid[k]).sum::<f64>() / area);
+            (area, centroid)
+        };
+        for (a, b) in coarse.faces.iter().zip(&fine.faces) {
+            assert_eq!(a.surface_type, b.surface_type, "{:?} vs {:?}", a, b);
+            assert!((a.area - b.area).abs() < 1e-6 * a.area, "{:?} vs {:?}", a, b);
+            assert!(close(&a.centroid, &b.centroid, 1e-6), "{:?} vs {:?}", a, b);
+            assert!(b.nodes > a.nodes, "{:?} vs {:?}", a, b);
+            for (m, row) in [(coarse_mesh, a), (fine_mesh, b)] {
+                let (area, centroid) = meshed(m, &row.name);
+                assert!((area - row.area).abs() < 0.05 * row.area, "S_{} meshes {} mm^2 of {:?}", row.name, area, row);
+                assert!(
+                    close(&centroid, &row.centroid, 0.05),
+                    "S_{} is centred at {:?}, not on {:?}",
+                    row.name,
+                    centroid,
+                    row
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn an_existing_output_is_refused_unless_overwrite_is_set() {
         let (dir, roots) = sandbox("exists");
         std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
