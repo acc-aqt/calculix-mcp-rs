@@ -77,7 +77,7 @@ fn sizes(p: &CadMeshIn) -> Result<(f64, f64, f64), ToolError> {
     Ok((size, min, max))
 }
 
-/// The Gmsh script: load the STEP file in mm, one physical group per CAD surface (numbered as
+/// The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
 /// the surface) and one for the volume, element sizes, second order.
 fn geo_script((size, min, max): (f64, f64, f64)) -> String {
     format!(
@@ -85,6 +85,10 @@ fn geo_script((size, min, max): (f64, f64, f64)) -> String {
 Geometry.OCCTargetUnit = "MM";
 Merge "{STEP_NAME}";
 volumes[] = Volume{{:}};
+If (#volumes[] != 1)
+  Error("the STEP file has %g solids; cad_mesh meshes exactly one solid", #volumes[]);
+  Exit;
+EndIf
 Physical Volume(1) = {{volumes[]}};
 surfaces[] = Surface{{:}};
 For i In {{0:#surfaces[]-1}}
@@ -216,6 +220,8 @@ mod tests {
     use std::path::Path;
 
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/block_hole.step");
+    /// Two separate 10 mm cubes.
+    const TWO_SOLIDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/two_blocks.step");
     /// 40 x 30 x 10 mm block minus a 4 mm radius hole through its 10 mm thickness.
     const CAD_VOLUME: f64 = 12000.0 - 160.0 * std::f64::consts::PI;
 
@@ -342,6 +348,23 @@ mod tests {
         let out = mesh(Arc::new(roots), Some(cfg), CadMeshIn { overwrite: true, ..input(4.0) }).await.unwrap();
         assert!(out.mesh.elements > 100);
         assert!(!std::fs::read_to_string(dir.join("block_hole.inp")).unwrap().contains("** old"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_more_than_one_solid_is_refused_with_the_solid_count() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("solids");
+        std::fs::copy(TWO_SOLIDS, dir.join("two_blocks.step")).unwrap();
+        let p = CadMeshIn {
+            step_path: "two_blocks.step".into(),
+            output_path: "two_blocks.inp".into(),
+            ..input(4.0)
+        };
+        let e = mesh(Arc::new(roots), Some(cfg), p).await.unwrap_err();
+        assert_eq!(e.code, "GMSH_FAILED", "{}", e.message);
+        assert!(e.message.contains("2 solids"), "{}", e.message);
+        assert!(!dir.join("two_blocks.inp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
