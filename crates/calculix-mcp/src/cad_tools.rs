@@ -109,8 +109,15 @@ pub struct Axis {
     pub direction: [f64; 3],
 }
 
-/// Element sizes (target, min, max), checked.
-fn sizes(p: &CadMeshIn) -> Result<(f64, f64, f64), ToolError> {
+/// Element sizes in mm, checked: 0 <= min <= size <= max.
+#[derive(Debug, Clone, Copy)]
+struct Sizes {
+    size: f64,
+    min: f64,
+    max: f64,
+}
+
+fn sizes(p: &CadMeshIn) -> Result<Sizes, ToolError> {
     let (size, min, max) = (p.size, p.min_size.unwrap_or(0.0), p.max_size.unwrap_or(p.size));
     if !(size.is_finite() && size > 0.0) {
         return Err(ToolError::invalid(format!("size must be a positive number of mm, got {}", size)));
@@ -121,13 +128,13 @@ fn sizes(p: &CadMeshIn) -> Result<(f64, f64, f64), ToolError> {
             min, size, max
         )));
     }
-    Ok((size, min, max))
+    Ok(Sizes { size, min, max })
 }
 
 // The Gmsh script: load the STEP file in mm, stop unless it holds exactly one solid, one physical group per CAD surface (numbered as
 /// the surface) and one for the volume, element sizes, second order (curved or straight-sided). For the face table it also writes each surface's area and
 /// centroid to `faces.txt` and each face alone (a copy, deleted again) to `face_<n>.brep`, which names its surface type.
-fn geo_script((size, min, max): (f64, f64, f64), straight_sided: bool) -> String {
+fn geo_script(Sizes { size, min, max }: Sizes, straight_sided: bool) -> String {
     let second_order_linear = u8::from(straight_sided);
     format!(
         r#"SetFactory("OpenCASCADE");
@@ -175,7 +182,7 @@ struct Staged {
     straight_sided: bool,
 }
 
-fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged, ToolError> {
+fn stage(roots: &Roots, p: &CadMeshIn, sizes: Sizes) -> Result<Staged, ToolError> {
     let step = roots.existing(&p.step_path, &["step", "stp"])?;
     let output = roots.creatable(&p.output_path, &["inp"])?;
     if output.exists() && !p.overwrite {
@@ -189,9 +196,9 @@ fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged,
     let header = format!(
         "cad_mesh: {} meshed with Gmsh, size {} mm (min {}, max {}); coordinates in mm",
         roots.display(&step),
-        sizes.0,
-        sizes.1,
-        sizes.2
+        sizes.size,
+        sizes.min,
+        sizes.max
     );
     Ok(Staged {
         run_dir,
@@ -303,6 +310,39 @@ fn mean_normal(faces: &[cgx_core::Face]) -> [f64; 3] {
     sum.map(|x| x / len)
 }
 
+/// One row of the face table: OpenCASCADE's area and centroid, the geometry its surface type has (plane: outward normal from
+/// the mesh faces of S_F<n>; cylinder: axis and radius) and the node count of N_F<n>.
+fn face_row(m: &cgx_core::InpMesh, name: String, surface: Surface, area: f64, centroid: [f64; 3]) -> FaceRow {
+    let centroid = centroid.map(|x| rounded(x, 6));
+    let nodes = m.sets.get(&format!("N_{}", name)).map_or(0, |s| s.node_ids.len());
+    let mut row = FaceRow {
+        surface_type: surface.kind().into(),
+        area: rounded(area, 6),
+        centroid,
+        normal: None,
+        axis: None,
+        radius: None,
+        nodes,
+        name,
+    };
+    match surface {
+        Surface::Plane => {
+            let faces = cgx_core::faces_of_surface(m, &format!("S_{}", row.name)).unwrap_or_default();
+            row.normal = (!faces.is_empty()).then(|| mean_normal(&faces).map(|x| rounded(x, 9)));
+        }
+        Surface::Cylinder { origin, axis, radius } => {
+            let along: f64 = (0..3).map(|k| (centroid[k] - origin[k]) * axis[k]).sum();
+            row.axis = Some(Axis {
+                point: [0, 1, 2].map(|k| rounded(origin[k] + along * axis[k], 6)),
+                direction: axis.map(|x| rounded(x, 9)),
+            });
+            row.radius = Some(rounded(radius, 6));
+        }
+        _ => {}
+    }
+    row
+}
+
 /// The face table: Gmsh's per-face area, centroid and BREP from the run directory, outward normals
 /// and node counts from the include file written.
 fn face_table(run_dir: &Path, include: &Path) -> Result<Vec<FaceRow>, String> {
@@ -322,34 +362,7 @@ fn face_table(run_dir: &Path, include: &Path) -> Result<Vec<FaceRow>, String> {
         let brep_name = format!("face_{}.brep", tag);
         let brep = std::fs::read_to_string(run_dir.join(&brep_name)).map_err(|e| format!("Gmsh wrote no {}: {}", brep_name, e))?;
         let surface = occ_face::read(&brep).map_err(|e| format!("{}: {}", brep_name, e))?;
-        let centroid = [cx, cy, cz].map(|x| rounded(x, 6));
-        let nodes = m.sets.get(&format!("N_{}", name)).map_or(0, |s| s.node_ids.len());
-        let (mut normal, mut axis, mut radius) = (None, None, None);
-        match surface {
-            Surface::Plane => {
-                let faces = cgx_core::faces_of_surface(&m, &format!("S_{}", name)).unwrap_or_default();
-                normal = (!faces.is_empty()).then(|| mean_normal(&faces).map(|x| rounded(x, 9)));
-            }
-            Surface::Cylinder { origin, axis: d, radius: r } => {
-                let along: f64 = (0..3).map(|k| (centroid[k] - origin[k]) * d[k]).sum();
-                axis = Some(Axis {
-                    point: [0, 1, 2].map(|k| rounded(origin[k] + along * d[k], 6)),
-                    direction: d.map(|x| rounded(x, 9)),
-                });
-                radius = Some(rounded(r, 6));
-            }
-            _ => {}
-        }
-        rows.push(FaceRow {
-            name,
-            surface_type: surface.kind().into(),
-            area: rounded(area, 6),
-            centroid,
-            normal,
-            axis,
-            radius,
-            nodes,
-        });
+        rows.push(face_row(&m, name, surface, area, [cx, cy, cz]));
     }
     Ok(rows)
 }
