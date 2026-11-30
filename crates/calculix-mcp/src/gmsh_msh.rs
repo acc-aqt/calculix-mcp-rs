@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Carlo Daniel Monjaraz Tec
+
+//! Gmsh `.msh` (format 4.1, ASCII) to a CalculiX include file: a pure conversion, no Gmsh needed.
+
+use std::collections::HashMap;
+
+/// Gmsh element type of the 10-node (second-order) tetrahedron.
+const GMSH_TET10: u32 = 11;
+/// Gmsh element types of other volume elements, which this conversion does not write.
+const GMSH_OTHER_VOLUMES: [(u32, &str); 4] = [(4, "4-node tetrahedra"), (5, "hexahedra"), (6, "prisms"), (7, "pyramids")];
+/// CalculiX C3D10 node k is Gmsh tet10 node `GMSH_TO_CCX_TET10[k]`. Both put the corners first and
+/// the mid-side nodes of edges 0-1, 1-2, 2-0, 0-3 next; the last two differ: CalculiX has edges 1-3
+/// then 2-3 (0-based), Gmsh has 3-2 then 3-1.
+const GMSH_TO_CCX_TET10: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 8];
+
+/// The elements of one entity block of `$Elements`: all of one type on one CAD entity.
+#[derive(Debug)]
+pub struct ElementBlock {
+    /// 0 point, 1 curve, 2 surface, 3 volume
+    pub dim: u8,
+    /// Gmsh element type number (9: 6-node triangle, 11: 10-node tetrahedron)
+    pub element_type: u32,
+    /// (element tag, node tags in Gmsh order)
+    pub elements: Vec<(u64, Vec<u64>)>,
+}
+
+/// A parsed `.msh` file: node coordinates by tag, and the element blocks in file order.
+#[derive(Debug, Default)]
+pub struct Msh {
+    pub nodes: HashMap<u64, [f64; 3]>,
+    pub blocks: Vec<ElementBlock>,
+}
+
+/// The CalculiX include file made from a `.msh`.
+#[derive(Debug)]
+pub struct Include {
+    pub text: String,
+    pub nodes: usize,
+    pub elements: usize,
+}
+
+/// The numbers of one `$Section ... $EndSection`, read in order.
+struct Tokens<'a> {
+    section: &'static str,
+    it: Box<dyn Iterator<Item = &'a str> + 'a>,
+}
+
+impl<'a> Tokens<'a> {
+    fn of(text: &'a str, section: &'static str) -> Result<Self, String> {
+        let (open, close) = (format!("${}", section), format!("$End{}", section));
+        let mut it = text.split_whitespace();
+        it.by_ref()
+            .find(|t| *t == open)
+            .ok_or_else(|| format!("the .msh file has no {} section", open))?;
+        Ok(Self {
+            section,
+            it: Box::new(it.take_while(move |t| *t != close)),
+        })
+    }
+
+    fn next<T: std::str::FromStr>(&mut self) -> Result<T, String> {
+        let t = self.it.next().ok_or_else(|| format!("the ${} section ends early", self.section))?;
+        t.parse()
+            .map_err(|_| format!("the ${} section has '{}' where a number was expected", self.section, t))
+    }
+}
+
+/// Parse a Gmsh `.msh` file of format 4.1, ASCII.
+pub fn parse(text: &str) -> Result<Msh, String> {
+    let mut fmt = Tokens::of(text, "MeshFormat")?;
+    let (version, file_type): (String, u8) = (fmt.next()?, fmt.next()?);
+    if version != "4.1" {
+        return Err(format!("the .msh file is format {}; only 4.1 is read", version));
+    }
+    if file_type != 0 {
+        return Err("the .msh file is binary; only ASCII is read".into());
+    }
+
+    let mut t = Tokens::of(text, "Nodes")?;
+    let (blocks, total): (usize, usize) = (t.next()?, t.next()?);
+    let (_min, _max): (u64, u64) = (t.next()?, t.next()?);
+    let mut nodes = HashMap::with_capacity(total);
+    for _ in 0..blocks {
+        let (dim, _entity, parametric, n): (u8, i32, u8, usize) = (t.next()?, t.next()?, t.next()?, t.next()?);
+        let tags = (0..n).map(|_| t.next()).collect::<Result<Vec<u64>, _>>()?;
+        // Parametric coordinates follow x y z on curves and surfaces when `parametric` is 1.
+        let extra = if parametric == 1 { dim as usize } else { 0 };
+        for tag in tags {
+            let xyz = [t.next()?, t.next()?, t.next()?];
+            for _ in 0..extra {
+                t.next::<f64>()?;
+            }
+            nodes.insert(tag, xyz);
+        }
+    }
+
+    let mut t = Tokens::of(text, "Elements")?;
+    let (count, _total, _min, _max): (usize, usize, u64, u64) = (t.next()?, t.next()?, t.next()?, t.next()?);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (dim, _entity, element_type, n): (u8, i32, u32, usize) = (t.next()?, t.next()?, t.next()?, t.next()?);
+        let per = nodes_per_element(element_type).ok_or_else(|| format!("unknown Gmsh element type {}", element_type))?;
+        let mut elements = Vec::with_capacity(n);
+        for _ in 0..n {
+            let tag = t.next()?;
+            elements.push((tag, (0..per).map(|_| t.next()).collect::<Result<Vec<u64>, _>>()?));
+        }
+        out.push(ElementBlock { dim, element_type, elements });
+    }
+    Ok(Msh { nodes, blocks: out })
+}
+
+/// Nodes of the Gmsh element types a first- or second-order mesh contains.
+fn nodes_per_element(element_type: u32) -> Option<usize> {
+    Some(match element_type {
+        15 => 1,
+        1 => 2,
+        2 | 8 => 3,
+        3 | 4 => 4,
+        7 => 5,
+        6 | 9 => 6,
+        5 | 16 => 8,
+        10 => 9,
+        11 => 10,
+        _ => return None,
+    })
+}
+
+/// The CalculiX include file: `*NODE` (NSET=Nall) with the nodes the tetrahedra use, then the
+/// 10-node tetrahedra as `*ELEMENT, TYPE=C3D10, ELSET=Eall`, numbered from 1 in file order.
+/// `header` becomes a `**` comment line at the top.
+pub fn to_include(msh: &Msh, header: &str) -> Result<Include, String> {
+    if let Some((_, what)) = GMSH_OTHER_VOLUMES
+        .iter()
+        .find(|(ty, _)| msh.blocks.iter().any(|b| b.dim == 3 && b.element_type == *ty))
+    {
+        return Err(format!("the mesh contains {}; only 10-node tetrahedra are converted", what));
+    }
+    let tets: Vec<&Vec<u64>> = msh
+        .blocks
+        .iter()
+        .filter(|b| b.element_type == GMSH_TET10)
+        .flat_map(|b| b.elements.iter().map(|(_, n)| n))
+        .collect();
+    if tets.is_empty() {
+        return Err("the mesh contains no 10-node tetrahedra".into());
+    }
+    let mut used: Vec<u64> = tets.iter().flat_map(|n| n.iter().copied()).collect();
+    used.sort_unstable();
+    used.dedup();
+
+    let mut text = String::new();
+    for line in header.lines() {
+        text += &format!("** {}\n", line);
+    }
+    text += "*NODE, NSET=Nall\n";
+    for tag in &used {
+        let p = msh.nodes.get(tag).ok_or_else(|| format!("element node {} has no coordinates in $Nodes", tag))?;
+        text += &format!("{}, {}, {}, {}\n", tag, p[0], p[1], p[2]);
+    }
+    text += "*ELEMENT, TYPE=C3D10, ELSET=Eall\n";
+    for (k, nodes) in tets.iter().enumerate() {
+        text += &(k + 1).to_string();
+        for &g in &GMSH_TO_CCX_TET10 {
+            text += &format!(", {}", nodes[g]);
+        }
+        text.push('\n');
+    }
+    Ok(Include {
+        text,
+        nodes: used.len(),
+        elements: tets.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgx_core::{element_volume, read_inp_mesh};
+
+    /// One 10-node tetrahedron on the unit corner, in Gmsh's node order: corners 1-4, then the
+    /// mid-side nodes of edges 0-1, 1-2, 2-0, 3-0, 3-2, 3-1 (0-based corners). The nodes are split
+    /// over two entity blocks, and a 6-node triangle sits on surface 7, as Gmsh writes them.
+    const ONE_TET10: &str = "$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$Nodes
+2 10 1 10
+2 7 0 3
+1
+2
+3
+0 0 0
+1 0 0
+0 1 0
+3 1 0 7
+4
+5
+6
+7
+8
+9
+10
+0 0 1
+0.5 0 0
+0.5 0.5 0
+0 0.5 0
+0 0 0.5
+0 0.5 0.5
+0.5 0 0.5
+$EndNodes
+$Elements
+2 2 1 2
+2 7 9 1
+1 1 3 2 7 6 5
+3 1 11 1
+2 1 2 3 4 5 6 7 8 9 10
+$EndElements
+";
+
+    fn coords(text: &str) -> std::collections::HashMap<u32, [f64; 3]> {
+        let body = text.split("*NODE").nth(1).unwrap().split('*').next().unwrap();
+        body.lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let v: Vec<&str> = l.split(',').map(str::trim).collect();
+                (v[0].parse().unwrap(), [v[1].parse().unwrap(), v[2].parse().unwrap(), v[3].parse().unwrap()])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tet10_is_written_as_c3d10_in_calculix_node_order() {
+        let inc = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
+        assert_eq!((inc.nodes, inc.elements), (10, 1));
+        assert!(
+            inc.text.contains("*ELEMENT, TYPE=C3D10, ELSET=Eall\n1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 9\n"),
+            "{}",
+            inc.text
+        );
+
+        // CalculiX C3D10: nodes 5-10 sit on edges 1-2, 2-3, 3-1, 1-4, 2-4, 3-4 (1-based positions).
+        let xyz = coords(&inc.text);
+        let conn: Vec<u32> = inc
+            .text
+            .lines()
+            .skip_while(|l| !l.starts_with("*ELEMENT"))
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .skip(1)
+            .map(|t| t.trim().parse().unwrap())
+            .collect();
+        for (mid, (a, b)) in [(5, (1, 2)), (6, (2, 3)), (7, (3, 1)), (8, (1, 4)), (9, (2, 4)), (10, (3, 4))] {
+            let (p, q, m) = (xyz[&conn[a - 1]], xyz[&conn[b - 1]], xyz[&conn[mid - 1]]);
+            for k in 0..3 {
+                assert_eq!(m[k], (p[k] + q[k]) / 2.0, "node {} is not the midpoint of corners {} and {}", mid, a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn the_include_reads_back_as_one_positive_c3d10() {
+        let inc = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
+        let path = std::env::temp_dir().join(format!("calculix-mcp-gmsh-msh-{}.inp", std::process::id()));
+        std::fs::write(&path, &inc.text).unwrap();
+        let mesh = read_inp_mesh(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
+        assert_eq!(mesh.element_types, ["C3D10"]);
+        assert_eq!(mesh.sets["EALL"].element_ids, [1]);
+        let v = element_volume(&mesh, 0).unwrap();
+        assert!((v - 1.0 / 6.0).abs() < 1e-12, "volume {}", v);
+    }
+
+    #[test]
+    fn only_ascii_format_4_1_is_read() {
+        assert!(parse(&ONE_TET10.replace("4.1 0 8", "2.2 0 8")).unwrap_err().contains("4.1"));
+        assert!(parse(&ONE_TET10.replace("4.1 0 8", "4.1 1 8")).unwrap_err().contains("ASCII"));
+    }
+
+    #[test]
+    fn a_mesh_without_tet10_is_refused() {
+        let linear = ONE_TET10.replace("3 1 11 1\n2 1 2 3 4 5 6 7 8 9 10", "3 1 4 1\n2 1 2 3 4");
+        assert!(to_include(&parse(&linear).unwrap(), "test").unwrap_err().contains("10-node"));
+    }
+}

@@ -13,6 +13,7 @@ mod edit_tools;
 mod error;
 mod folder;
 mod frd_tools;
+mod gmsh_msh;
 mod inp_tools;
 mod jobs;
 mod mesh_tools;
