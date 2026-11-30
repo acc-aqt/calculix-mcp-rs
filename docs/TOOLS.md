@@ -112,15 +112,16 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 - The script is screened for shell and path-escaping commands. That is a mitigation, not a sandbox.
 
 ### `cad_mesh`
-**What it's for.** Turn a CAD part into a mesh without writing a meshing script. It meshes one solid STEP file with Gmsh into a CalculiX include file: `*NODE` (node set `Nall`) and 10-node tetrahedra (`C3D10`) in element set `Eall`, at the element size you ask for.
+**What it's for.** Turn a CAD part into a mesh without writing a meshing script. It meshes one solid STEP file with Gmsh into a CalculiX include file: `*NODE` (node set `Nall`) and 10-node tetrahedra (`C3D10`) in element set `Eall`, at the element size you ask for. Every CAD face is named, so you can fix, load or contact it without selecting faces yourself.
 
 **Try:** "Mesh `block_hole.step` with 4 mm elements into `block_hole.inp`."
 
-**You get:** `block_hole.inp` with 2358 nodes and 1198 C3D10 elements, box (0,0,0) to (40,30,10), sets `EALL` (1198) and `NALL` (2358), no Gmsh warnings. Gmsh's script, log and `.msh` stay under `.calculix-mcp/gmsh/<run>/`.
+**You get:** `block_hole.inp` with 2358 nodes and 1198 C3D10 elements, box (0,0,0) to (40,30,10), sets `EALL` (1198) and `NALL` (2358), and a pair `N_F1`/`S_F1` to `N_F7`/`S_F7` for the six block faces and the hole wall, no Gmsh warnings. Gmsh's script, log and `.msh` stay under `.calculix-mcp/gmsh/<run>/`.
 
 **Good to know:**
 - Lengths are in mm: Gmsh converts the STEP file's unit to mm. Sizes (`size`, optional `min_size` and `max_size`) are in mm too.
 - Wrap the file in a deck with `*INCLUDE`, a `*MATERIAL` and `*SOLID SECTION, ELSET=Eall`, then run `mesh_check` on the deck.
+- Face sets: CAD face n (the OpenCASCADE surface number of the STEP part) gets node set `N_F<n>` (every node on the face, mid-side nodes too) and element-face surface `S_F<n>` (`*SURFACE, TYPE=ELEMENT`, one `element, S1`-`S4` line per tetrahedron face on it). Use `N_F<n>` in `*BOUNDARY`, `S_F<n>` in `*DLOAD` (pressure) or as a contact surface. The numbers come from the STEP file, not the mesh.
 - Gmsh is a separate program, started per call and never linked into the server.
 
 ## Mesh checks and selections
