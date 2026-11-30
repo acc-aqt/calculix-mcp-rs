@@ -1,4 +1,4 @@
-# The 18 tools of calculix-mcp
+# The 19 tools of calculix-mcp
 
 These tools let an AI assistant read, check, edit and solve CalculiX models for you. You talk to the assistant in plain language and it picks the tools; you never call them by hand. Paths are relative to the models folder, the folder that holds your models (see `models_folder`). The examples below were run for real; numbers are shortened and are in deck units.
 
@@ -13,6 +13,7 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 | | `inp_edit` | Change cards, written to a new deck with a diff |
 | Geometry and meshing | `cgx_help` | CalculiX GraphiX command reference with tested examples |
 | | `cgx_run_batch` | Run a GraphiX script headlessly to build and mesh geometry |
+| | `cad_mesh` | Mesh a solid STEP part with Gmsh into a C3D10 include file |
 | Mesh checks and selections | `mesh_check` | Parts, free nodes, inverted elements, volume, mass, bad sets |
 | | `mesh_select` | Pick faces by geometry; save as a surface or node set |
 | | `mesh_contact_pairs` | Find faces that face each other; save contact surfaces |
@@ -87,7 +88,7 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 
 ## Geometry and meshing
 
-`cgx_help` works without `--cgx`; `cgx_run_batch` needs it.
+`cgx_help` works without `--cgx`; `cgx_run_batch` needs it. `cad_mesh` needs `--gmsh`.
 
 ### `cgx_help`
 **What it's for.** The CalculiX GraphiX command reference, split into topics (points, lines, surfaces, bodies, sweeps, meshing, sets, `send`, and so on). Every example was run with cgx.
@@ -109,6 +110,18 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 **Good to know:**
 - cgx exits with success even when a command fails, so the result carries an `errors` list; check counts before using the mesh.
 - The script is screened for shell and path-escaping commands. That is a mitigation, not a sandbox.
+
+### `cad_mesh`
+**What it's for.** Turn a CAD part into a mesh without writing a meshing script. It meshes one solid STEP file with Gmsh into a CalculiX include file: `*NODE` (node set `Nall`) and 10-node tetrahedra (`C3D10`) in element set `Eall`, at the element size you ask for.
+
+**Try:** "Mesh `block_hole.step` with 4 mm elements into `block_hole.inp`."
+
+**You get:** `block_hole.inp` with 2358 nodes and 1198 C3D10 elements, box (0,0,0) to (40,30,10), sets `EALL` (1198) and `NALL` (2358), no Gmsh warnings. Gmsh's script, log and `.msh` stay under `.calculix-mcp/gmsh/<run>/`.
+
+**Good to know:**
+- Lengths are in mm: Gmsh converts the STEP file's unit to mm. Sizes (`size`, optional `min_size` and `max_size`) are in mm too.
+- Wrap the file in a deck with `*INCLUDE`, a `*MATERIAL` and `*SOLID SECTION, ELSET=Eall`, then run `mesh_check` on the deck.
+- Gmsh is a separate program, started per call and never linked into the server.
 
 ## Mesh checks and selections
 
@@ -266,5 +279,5 @@ Needs `--ccx`. Solves run on a private copy of the deck in `<root>/.calculix-mcp
 ## Setup reminder
 
 - Install and connect: see "Install and connect" in the [README](../README.md#install-and-connect); all flags are in the [server README](../crates/calculix-mcp/README.md#run-and-flags).
-- `--ccx NAME=PATH` enables solving (`ccx_solve`, the job tools, `ccx_diagnose` on live jobs); `--cgx PATH` enables geometry and meshing (`cgx_run_batch`).
+- `--ccx NAME=PATH` enables solving (`ccx_solve`, the job tools, `ccx_diagnose` on live jobs); `--cgx PATH` enables geometry and meshing (`cgx_run_batch`); `--gmsh PATH` enables meshing STEP files (`cad_mesh`).
 - Everything else, including `.inp` tools, mesh tools and `frd_*`, needs only a models folder; `cgx_help` needs nothing.

@@ -80,7 +80,7 @@ or share it with a project in `.mcp.json`:
 }
 ```
 
-The same block works for Antigravity (`~/.gemini/config/mcp_config.json`), VS Code with GitHub Copilot (`.mcp.json` or `~/.copilot/mcp-config.json`) and Claude Desktop. Add `--cgx PATH` to enable geometry and meshing. The models folder follows the folder you open, or you can tell the assistant where your models are.
+The same block works for Antigravity (`~/.gemini/config/mcp_config.json`), VS Code with GitHub Copilot (`.mcp.json` or `~/.copilot/mcp-config.json`) and Claude Desktop. Add `--cgx PATH` to enable geometry and meshing, and `--gmsh PATH` to mesh STEP files. The models folder follows the folder you open, or you can tell the assistant where your models are.
 
 Then ask in plain language:
 
@@ -98,7 +98,7 @@ All flags, client setups, platform notes, the safety model and limitations are i
 |---|---|
 | Setup | `models_folder` |
 | Decks | `inp_inspect`, `inp_cards`, `inp_consolidate`, `inp_edit` |
-| Geometry | `cgx_run_batch`, `cgx_help` |
+| Geometry | `cgx_run_batch`, `cgx_help`, `cad_mesh` |
 | Mesh | `mesh_check`, `mesh_select`, `mesh_contact_pairs` |
 | Solve | `ccx_solve`, `ccx_job_status`, `ccx_job_cancel`, `ccx_job_list`, `ccx_diagnose` |
 | Results | `frd_summary`, `frd_sets`, `frd_query_set` |
