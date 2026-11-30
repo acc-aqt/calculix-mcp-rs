@@ -122,6 +122,9 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 - Lengths are in mm: Gmsh converts the STEP file's unit to mm. Sizes (`size`, optional `min_size` and `max_size`) are in mm too.
 - Wrap the file in a deck with `*INCLUDE`, a `*MATERIAL` and `*SOLID SECTION, ELSET=Eall`, then run `mesh_check` on the deck.
 - Gmsh is a separate program, started per call and never linked into the server.
+- The STEP file must hold exactly one solid; otherwise Gmsh stops with "the STEP file has 2 solids; cad_mesh meshes exactly one solid" (`GMSH_FAILED`). An unreadable file, a failed mesh or a crash comes back as `GMSH_FAILED` with Gmsh's `Error` lines.
+- An existing output file is refused (`RESULTS_EXIST`) unless you pass `overwrite: true`.
+- Gmsh is stopped after `timeout_s` (default 600 s, at most 3600 s).
 
 ## Mesh checks and selections
 
