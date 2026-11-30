@@ -6,6 +6,7 @@
 //! stdout carries JSON-RPC only; all diagnostics go to stderr.
 #![deny(clippy::print_stdout)]
 
+mod cad_tools;
 mod ccx_tools;
 mod cgx_tools;
 mod contact_tools;
@@ -50,12 +51,16 @@ struct Args {
     /// CalculiX GraphiX binary for cgx_run_batch (runs scripts with -bg). Without it the tool is disabled
     #[arg(long = "cgx", value_name = "PATH")]
     cgx: Option<PathBuf>,
+
+    /// Gmsh binary for cad_mesh (meshes STEP files, run as a separate process). Without it the tool is disabled
+    #[arg(long = "gmsh", value_name = "PATH")]
+    gmsh: Option<PathBuf>,
 }
 
-/// Validate `--cgx PATH`: the binary must exist; it is stored canonicalised.
-fn parse_cgx(path: &std::path::Path) -> anyhow::Result<PathBuf> {
-    let binary = path.canonicalize().map_err(|e| anyhow::anyhow!("--cgx {}: {}", path.display(), e))?;
-    anyhow::ensure!(binary.is_file(), "--cgx {} is not a file", binary.display());
+/// Validate a `--cgx PATH` or `--gmsh PATH` binary: it must exist; it is stored canonicalised.
+fn parse_binary(flag: &str, path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let binary = path.canonicalize().map_err(|e| anyhow::anyhow!("{} {}: {}", flag, path.display(), e))?;
+    anyhow::ensure!(binary.is_file(), "{} {} is not a file", flag, binary.display());
     Ok(binary)
 }
 
@@ -136,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
     let mut server = server::CalculixServer::new(folder, jobs.clone());
     match &args.cgx {
         Some(path) => {
-            let binary = parse_cgx(path)?;
+            let binary = parse_binary("--cgx", path)?;
             eprintln!("cgx: {}", binary.display());
             server = server.with_cgx(cgx_tools::CgxConfig {
                 binary,
@@ -146,6 +151,18 @@ async fn main() -> anyhow::Result<()> {
             });
         }
         None => eprintln!("cgx: none (cgx_run_batch disabled; pass --cgx PATH)"),
+    }
+    match &args.gmsh {
+        Some(path) => {
+            let binary = parse_binary("--gmsh", path)?;
+            eprintln!("gmsh: {}", binary.display());
+            server = server.with_gmsh(cad_tools::GmshConfig {
+                binary,
+                env_passthrough: args.env_passthrough.clone(),
+                grace: std::time::Duration::from_secs(5),
+            });
+        }
+        None => eprintln!("gmsh: none (cad_mesh disabled; pass --gmsh PATH)"),
     }
     let service = server.serve(rmcp::transport::stdio()).await?;
     // Stop on client disconnect (stdin EOF) or a termination signal; never leave a solver behind.
@@ -172,6 +189,18 @@ mod tests {
         let solvers = parse_solvers(&specs).unwrap();
         assert_eq!((solvers[0].json, solvers[1].json), (true, false));
         assert!(solver_line(&solvers[1]).starts_with("solver 's': stock CalculiX (no JSON telemetry;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_binary_flag_must_name_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("calculix-mcp-main-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = parse_binary("--gmsh", &dir.join("no-gmsh")).unwrap_err().to_string();
+        assert!(missing.starts_with("--gmsh "), "{}", missing);
+        assert!(parse_binary("--gmsh", &dir).unwrap_err().to_string().ends_with("is not a file"));
+        std::fs::write(dir.join("gmsh"), "").unwrap();
+        assert_eq!(parse_binary("--gmsh", &dir.join("./gmsh")).unwrap(), dir.canonicalize().unwrap().join("gmsh"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

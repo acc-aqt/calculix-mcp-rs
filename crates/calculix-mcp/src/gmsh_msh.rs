@@ -32,14 +32,6 @@ pub struct Msh {
     pub blocks: Vec<ElementBlock>,
 }
 
-/// The CalculiX include file made from a `.msh`.
-#[derive(Debug)]
-pub struct Include {
-    pub text: String,
-    pub nodes: usize,
-    pub elements: usize,
-}
-
 /// The numbers of one `$Section ... $EndSection`, read in order.
 struct Tokens<'a> {
     section: &'static str,
@@ -130,7 +122,7 @@ fn nodes_per_element(element_type: u32) -> Option<usize> {
 /// The CalculiX include file: `*NODE` (NSET=Nall) with the nodes the tetrahedra use, then the
 /// 10-node tetrahedra as `*ELEMENT, TYPE=C3D10, ELSET=Eall`, numbered from 1 in file order.
 /// `header` becomes a `**` comment line at the top.
-pub fn to_include(msh: &Msh, header: &str) -> Result<Include, String> {
+pub fn to_include(msh: &Msh, header: &str) -> Result<String, String> {
     if let Some((_, what)) = GMSH_OTHER_VOLUMES
         .iter()
         .find(|(ty, _)| msh.blocks.iter().any(|b| b.dim == 3 && b.element_type == *ty))
@@ -167,11 +159,7 @@ pub fn to_include(msh: &Msh, header: &str) -> Result<Include, String> {
         }
         text.push('\n');
     }
-    Ok(Include {
-        text,
-        nodes: used.len(),
-        elements: tets.len(),
-    })
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -233,18 +221,16 @@ $EndElements
 
     #[test]
     fn tet10_is_written_as_c3d10_in_calculix_node_order() {
-        let inc = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
-        assert_eq!((inc.nodes, inc.elements), (10, 1));
+        let text = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
         assert!(
-            inc.text.contains("*ELEMENT, TYPE=C3D10, ELSET=Eall\n1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 9\n"),
+            text.contains("*ELEMENT, TYPE=C3D10, ELSET=Eall\n1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 9\n"),
             "{}",
-            inc.text
+            text
         );
 
         // CalculiX C3D10: nodes 5-10 sit on edges 1-2, 2-3, 3-1, 1-4, 2-4, 3-4 (1-based positions).
-        let xyz = coords(&inc.text);
-        let conn: Vec<u32> = inc
-            .text
+        let xyz = coords(&text);
+        let conn: Vec<u32> = text
             .lines()
             .skip_while(|l| !l.starts_with("*ELEMENT"))
             .nth(1)
@@ -263,13 +249,13 @@ $EndElements
 
     #[test]
     fn the_include_reads_back_as_one_positive_c3d10() {
-        let inc = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
+        let text = to_include(&parse(ONE_TET10).unwrap(), "test").unwrap();
         let path = std::env::temp_dir().join(format!("calculix-mcp-gmsh-msh-{}.inp", std::process::id()));
-        std::fs::write(&path, &inc.text).unwrap();
+        std::fs::write(&path, &text).unwrap();
         let mesh = read_inp_mesh(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(mesh.warnings.is_empty(), "{:?}", mesh.warnings);
-        assert_eq!(mesh.element_types, ["C3D10"]);
+        assert_eq!((mesh.nodes.len(), mesh.element_types.as_slice()), (10, &["C3D10".to_string()][..]));
         assert_eq!(mesh.sets["EALL"].element_ids, [1]);
         let v = element_volume(&mesh, 0).unwrap();
         assert!((v - 1.0 / 6.0).abs() < 1e-12, "volume {}", v);

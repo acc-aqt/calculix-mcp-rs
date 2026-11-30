@@ -424,9 +424,9 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Create `<root>/.calculix-mcp/cgx/<run_id>/` with a private `tmp/`.
-fn new_run_dir(root: &Path) -> Result<(String, PathBuf), ToolError> {
-    let base = root.join(".calculix-mcp").join("cgx");
+/// Create `<root>/.calculix-mcp/<tool>/<run_id>/` with a private `tmp/`.
+pub(crate) fn new_run_dir(root: &Path, tool: &str) -> Result<(String, PathBuf), ToolError> {
+    let base = root.join(".calculix-mcp").join(tool);
     std::fs::create_dir_all(&base).map_err(ToolError::internal)?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     for salt in 0..100u32 {
@@ -437,7 +437,7 @@ fn new_run_dir(root: &Path) -> Result<(String, PathBuf), ToolError> {
             return Ok((id, dir));
         }
     }
-    Err(ToolError::internal("could not allocate a cgx run id"))
+    Err(ToolError::internal(format!("could not allocate a {} run id", tool)))
 }
 
 /// Size and modification time of every file under `dir`, except the server's own files.
@@ -464,7 +464,7 @@ fn snapshot(dir: &Path) -> HashMap<PathBuf, (u64, Option<SystemTime>)> {
 fn stage(roots: &Roots, p: CgxRunIn) -> Result<Staged, ToolError> {
     let timeout = validate_timeout(p.timeout_s)?;
     let (name, text, _base, plan) = screen(roots, &p)?;
-    let (run_id, run_dir) = new_run_dir(roots.first())?;
+    let (run_id, run_dir) = new_run_dir(roots.first(), "cgx")?;
     std::fs::write(run_dir.join(&name), &text).map_err(ToolError::internal)?;
     let mut copied = Vec::new();
     if p.script_path.is_some() {
@@ -543,7 +543,7 @@ pub struct CgxRunOut {
     pub next: String,
 }
 
-fn summarize(roots: &Roots, path: &Path) -> MeshSummary {
+pub(crate) fn summarize(roots: &Roots, path: &Path) -> MeshSummary {
     let file = roots.display(path);
     match read_inp_mesh(path) {
         Err(e) => MeshSummary {
@@ -714,7 +714,7 @@ fn report(roots: &Roots, s: &Staged, end: Ending) -> CgxRunOut {
 // ---------- running ----------
 
 /// Kills the run's process group if the tool call is dropped (client cancel, server shutdown).
-struct GroupGuard(Option<u32>);
+pub(crate) struct GroupGuard(pub(crate) Option<u32>);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {

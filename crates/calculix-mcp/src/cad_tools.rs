@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Carlo Daniel Monjaraz Tec
+
+//! `cad_mesh`: mesh one solid STEP part with Gmsh into a CalculiX include file.
+//!
+//! The STEP file is copied into a private run directory, where a generated `.geo` script loads it
+//! through OpenCASCADE and `gmsh -3` writes a `.msh` (4.1, ASCII). Gmsh runs as a separate process
+//! and is never linked. The `.msh` is converted by [`crate::gmsh_msh`].
+
+use crate::cgx_tools::{new_run_dir, summarize, GroupGuard, MeshSummary};
+use crate::error::ToolError;
+use crate::gmsh_msh;
+use crate::jobs::{exit_parts, isolated_command, terminate_group};
+use crate::paths::Roots;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(600);
+const STEP_NAME: &str = "part.step";
+const GEO_NAME: &str = "mesh.geo";
+const MSH_NAME: &str = "mesh.msh";
+const MAX_LOG_LINES: usize = 20;
+
+/// The configured Gmsh binary and the limits of a run.
+#[derive(Debug, Clone)]
+pub struct GmshConfig {
+    pub binary: PathBuf,
+    pub env_passthrough: Vec<String>,
+    /// Time between SIGTERM and SIGKILL when a run is stopped
+    pub grace: Duration,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CadMeshIn {
+    /// STEP file (.step or .stp) with exactly one solid
+    pub step_path: String,
+    /// Include file to write (.inp): *NODE (NSET=Nall) and *ELEMENT, TYPE=C3D10, ELSET=Eall
+    pub output_path: String,
+    /// Target element size in mm (the STEP file's coordinates are converted to mm)
+    pub size: f64,
+    /// Smallest element size in mm (default 0)
+    pub min_size: Option<f64>,
+    /// Largest element size in mm (default: size)
+    pub max_size: Option<f64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CadMeshOut {
+    /// Relative to the server root; Gmsh's script, log and .msh are kept there
+    pub run_dir: String,
+    /// The include file written: node and element counts, element types, bounding box (mm) and sets
+    pub mesh: MeshSummary,
+    /// Gmsh's warning lines (at most 20)
+    pub gmsh_warnings: Vec<String>,
+    pub elapsed_s: f64,
+    pub next: String,
+}
+
+/// Element sizes (target, min, max), checked.
+fn sizes(p: &CadMeshIn) -> Result<(f64, f64, f64), ToolError> {
+    let (size, min, max) = (p.size, p.min_size.unwrap_or(0.0), p.max_size.unwrap_or(p.size));
+    if !(size.is_finite() && size > 0.0) {
+        return Err(ToolError::invalid(format!("size must be a positive number of mm, got {}", size)));
+    }
+    if !(min.is_finite() && max.is_finite() && 0.0 <= min && min <= size && size <= max) {
+        return Err(ToolError::invalid(format!(
+            "sizes must satisfy 0 <= min_size <= size <= max_size, got {} <= {} <= {}",
+            min, size, max
+        )));
+    }
+    Ok((size, min, max))
+}
+
+/// The Gmsh script: load the STEP file in mm, one physical group per CAD surface (numbered as
+/// the surface) and one for the volume, element sizes, second order.
+fn geo_script((size, min, max): (f64, f64, f64)) -> String {
+    format!(
+        r#"SetFactory("OpenCASCADE");
+Geometry.OCCTargetUnit = "MM";
+Merge "{STEP_NAME}";
+volumes[] = Volume{{:}};
+Physical Volume(1) = {{volumes[]}};
+surfaces[] = Surface{{:}};
+For i In {{0:#surfaces[]-1}}
+  Physical Surface(surfaces[i]) = {{surfaces[i]}};
+EndFor
+MeshSize{{ PointsOf{{ Volume{{:}}; }} }} = {size};
+Mesh.MeshSizeMin = {min};
+Mesh.MeshSizeMax = {max};
+Mesh.ElementOrder = 2;
+Mesh.Binary = 0;
+"#
+    )
+}
+
+/// A staged run: the STEP copy and the script in a fresh run directory.
+struct Staged {
+    run_dir: PathBuf,
+    output: PathBuf,
+    header: String,
+}
+
+fn stage(roots: &Roots, p: &CadMeshIn, sizes: (f64, f64, f64)) -> Result<Staged, ToolError> {
+    let step = roots.existing(&p.step_path, &["step", "stp"])?;
+    let output = roots.creatable(&p.output_path, &["inp"])?;
+    let (_, run_dir) = new_run_dir(roots.first(), "gmsh")?;
+    std::fs::copy(&step, run_dir.join(STEP_NAME)).map_err(|e| ToolError::internal(format!("copy {}: {}", roots.display(&step), e)))?;
+    std::fs::write(run_dir.join(GEO_NAME), geo_script(sizes)).map_err(ToolError::internal)?;
+    let header = format!(
+        "cad_mesh: {} meshed with Gmsh, size {} mm (min {}, max {}); coordinates in mm",
+        roots.display(&step),
+        sizes.0,
+        sizes.1,
+        sizes.2
+    );
+    Ok(Staged { run_dir, output, header })
+}
+
+/// Gmsh log lines that start with `prefix` ("Warning" or "Error").
+fn log_lines(run_dir: &Path, prefix: &str) -> Vec<String> {
+    let log = std::fs::read_to_string(run_dir.join("gmsh.log")).unwrap_or_default();
+    log.lines()
+        .filter(|l| l.starts_with(prefix))
+        .take(MAX_LOG_LINES)
+        .map(|l| l.trim().chars().take(300).collect())
+        .collect()
+}
+
+fn failed(roots: &Roots, run_dir: &Path, why: String) -> ToolError {
+    let errors = log_lines(run_dir, "Error");
+    let detail = if errors.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", errors.join(" | "))
+    };
+    ToolError::new("GMSH_FAILED", format!("{}{}", why, detail)).hint(format!("Gmsh's script and full log are in {}.", roots.display(run_dir)))
+}
+
+/// Run `gmsh -3` on the staged script and wait for it, killing its process group on timeout.
+async fn execute(roots: &Roots, cfg: &GmshConfig, run_dir: &Path) -> Result<(), ToolError> {
+    let log = std::fs::File::create(run_dir.join("gmsh.log")).map_err(ToolError::internal)?;
+    let log_err = log.try_clone().map_err(ToolError::internal)?;
+    let mut cmd = isolated_command(&cfg.binary, run_dir, &run_dir.join("tmp"), &[], &cfg.env_passthrough);
+    cmd.args(["-3", GEO_NAME, "-o", MSH_NAME, "-format", "msh41"]).stdout(log).stderr(log_err);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::new("GMSH_FAILED", format!("cannot start {}: {}", cfg.binary.display(), e)))?;
+    let pid = child.id();
+    let _guard = GroupGuard(pid);
+    tokio::select! {
+        status = child.wait() => match status.map(exit_parts) {
+            Ok((Some(0), None)) => Ok(()),
+            Ok((code, signal)) => Err(failed(roots, run_dir, match signal {
+                Some(sig) => format!("Gmsh was killed by signal {}", sig),
+                None => format!("Gmsh exited with {}", code.unwrap_or(-1)),
+            })),
+            Err(e) => Err(ToolError::internal(format!("waiting for Gmsh: {}", e))),
+        },
+        _ = tokio::time::sleep(TIMEOUT) => {
+            terminate_group(&mut child, pid, cfg.grace).await;
+            Err(failed(roots, run_dir, format!("Gmsh did not finish within {} s", TIMEOUT.as_secs())))
+        }
+    }
+}
+
+/// Convert the `.msh`, write the include file and summarise it.
+fn finish(roots: &Roots, s: &Staged, elapsed: Duration) -> Result<CadMeshOut, ToolError> {
+    let text = std::fs::read_to_string(s.run_dir.join(MSH_NAME)).map_err(|e| failed(roots, &s.run_dir, format!("Gmsh wrote no mesh: {}", e)))?;
+    let msh = gmsh_msh::parse(&text).map_err(|e| failed(roots, &s.run_dir, e))?;
+    let include = gmsh_msh::to_include(&msh, &s.header).map_err(|e| failed(roots, &s.run_dir, e))?;
+    std::fs::write(&s.output, include).map_err(|e| ToolError::internal(format!("write {}: {}", roots.display(&s.output), e)))?;
+    let mesh = summarize(roots, &s.output);
+    let next = format!(
+        "Write a deck that includes {} (*INCLUDE, INPUT=...) with *MATERIAL and *SOLID SECTION, ELSET=Eall, then call mesh_check on the deck. Lengths are in mm.",
+        mesh.file
+    );
+    Ok(CadMeshOut {
+        run_dir: roots.display(&s.run_dir),
+        mesh,
+        gmsh_warnings: log_lines(&s.run_dir, "Warning"),
+        elapsed_s: (elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
+        next,
+    })
+}
+
+/// The `cad_mesh` tool: stage, run Gmsh, convert, report.
+pub async fn mesh(roots: Arc<Roots>, cfg: Option<Arc<GmshConfig>>, p: CadMeshIn) -> Result<CadMeshOut, ToolError> {
+    let cfg = cfg.ok_or_else(|| {
+        ToolError::new("TOOL_DISABLED", "no Gmsh binary is configured").hint("Start the server with --gmsh <absolute path to the gmsh binary>.")
+    })?;
+    let sizes = sizes(&p)?;
+    let started = Instant::now();
+    let r = roots.clone();
+    let staged = tokio::task::spawn_blocking(move || stage(&r, &p, sizes)).await.map_err(ToolError::internal)??;
+    execute(&roots, &cfg, &staged.run_dir).await?;
+    tokio::task::spawn_blocking(move || finish(&roots, &staged, started.elapsed()))
+        .await
+        .map_err(ToolError::internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh_tools::{check, MeshCheckIn};
+    use std::path::Path;
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/block_hole.step");
+    /// 40 x 30 x 10 mm block minus a 4 mm radius hole through its 10 mm thickness.
+    const CAD_VOLUME: f64 = 12000.0 - 160.0 * std::f64::consts::PI;
+
+    fn sandbox(tag: &str) -> (PathBuf, Roots) {
+        let dir = std::env::temp_dir().join(format!("calculix-mcp-cad-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let roots = Roots::new(vec![dir.clone()]).unwrap();
+        (dir, roots)
+    }
+
+    fn input(size: f64) -> CadMeshIn {
+        CadMeshIn {
+            step_path: "block_hole.step".into(),
+            output_path: "block_hole.inp".into(),
+            size,
+            min_size: None,
+            max_size: None,
+        }
+    }
+
+    /// `$GMSH_BIN`, else `gmsh` on the PATH or in the usual install folders. Tests skip without it.
+    fn real_gmsh() -> Option<Arc<GmshConfig>> {
+        let on_path = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .map(|d| d.join("gmsh"));
+        let usual = ["/opt/homebrew/bin/gmsh", "/usr/local/bin/gmsh", "/usr/bin/gmsh"].map(PathBuf::from);
+        let found = std::env::var_os("GMSH_BIN")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(on_path)
+            .chain(usual)
+            .find(|p| p.is_file());
+        if found.is_none() {
+            eprintln!("skipped: no gmsh binary (set GMSH_BIN)");
+        }
+        found.map(|binary| {
+            Arc::new(GmshConfig {
+                binary,
+                env_passthrough: Vec::new(),
+                grace: Duration::from_secs(2),
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn without_gmsh_the_tool_is_disabled() {
+        let (dir, roots) = sandbox("disabled");
+        let e = mesh(Arc::new(roots), None, input(4.0)).await.unwrap_err();
+        assert_eq!(e.code, "TOOL_DISABLED");
+        assert!(e.hint.unwrap().contains("--gmsh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmsh_block_with_hole_meshes_to_c3d10_that_passes_mesh_check() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("block");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let out = mesh(Arc::new(roots.clone()), Some(cfg), input(4.0)).await.unwrap();
+
+        let m = &out.mesh;
+        assert_eq!(m.file, "block_hole.inp");
+        assert!(dir.join("block_hole.inp").is_file());
+        assert_eq!(m.element_types.keys().collect::<Vec<_>>(), ["C3D10"], "C3D10 only");
+        assert!(m.elements > 100, "{} elements", m.elements);
+        let eall = m.sets.iter().find(|s| s.name == "EALL" && s.kind == "element").expect("ELSET Eall");
+        assert_eq!(eall.size, m.elements, "every element is in Eall");
+        let bb = m.bounding_box.as_ref().unwrap();
+        for (got, want) in bb.min.iter().chain(&bb.max).zip([0.0, 0.0, 0.0, 40.0, 30.0, 10.0]) {
+            assert!((got - want).abs() < 1e-6, "coordinates stay in mm: {:?}", bb);
+        }
+
+        let deck = "*INCLUDE, INPUT=block_hole.inp\n*MATERIAL, NAME=STEEL\n*ELASTIC\n210000, 0.3\n*SOLID SECTION, ELSET=Eall, MATERIAL=STEEL\n";
+        std::fs::write(dir.join("deck.inp"), deck).unwrap();
+        let c = check(&roots, MeshCheckIn { path: "deck.inp".into() }).unwrap();
+        assert_eq!(c.verdict, "OK", "{:?} {:?}", c.problems.items, c.notes);
+        assert_eq!((c.free_nodes.count, c.quality.non_positive_volume.count, c.parts.count), (0, 0, 1));
+        let error = (c.mass.volume - CAD_VOLUME).abs() / CAD_VOLUME;
+        eprintln!(
+            "block: {} nodes, {} C3D10, volume {:.2} vs CAD {:.2}, gmsh warnings {:?}",
+            m.nodes, m.elements, c.mass.volume, CAD_VOLUME, out.gmsh_warnings
+        );
+        assert!(error < 0.01, "mesh volume {} vs CAD {} ({:.3} %)", c.mass.volume, CAD_VOLUME, error * 100.0);
+        let _ = std::fs::remove_dir_all(Path::new(&dir));
+    }
+}
