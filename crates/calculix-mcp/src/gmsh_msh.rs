@@ -18,6 +18,8 @@ const GMSH_TO_CCX_TET10: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 8];
 /// Corners (0-based) of the CalculiX tetrahedron faces S1-S4: 1-2-3, 1-2-4, 2-3-4, 1-3-4 (1-based).
 /// Gmsh and CalculiX share the corner order, so these index the Gmsh tet10 too.
 const TET_FACE_CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]];
+/// The widest number ccx reads in a data line.
+const CCX_NUMBER_WIDTH: usize = 20;
 
 /// The elements of one entity block of `$Elements`: all of one type on one CAD entity.
 #[derive(Debug)]
@@ -163,7 +165,7 @@ pub fn to_include(msh: &Msh, header: &str) -> Result<String, String> {
     text += "*NODE, NSET=Nall\n";
     for tag in &used {
         let p = msh.nodes.get(tag).ok_or_else(|| format!("element node {} has no coordinates in $Nodes", tag))?;
-        text += &format!("{}, {}, {}, {}\n", tag, p[0], p[1], p[2]);
+        text += &format!("{}, {}, {}, {}\n", tag, ccx_number(p[0]), ccx_number(p[1]), ccx_number(p[2]));
     }
     text += "*ELEMENT, TYPE=C3D10, ELSET=Eall\n";
     for (k, nodes) in tets.iter().enumerate() {
@@ -175,6 +177,15 @@ pub fn to_include(msh: &Msh, header: &str) -> Result<String, String> {
     }
     text += &face_sets(msh, &tets)?;
     Ok(text)
+}
+
+/// ccx reads at most 20 characters per number. The shortest exact form is used when it fits
+/// (`38.5`, `6.661338147751e-16`); otherwise 13 significant digits, which always fit.
+fn ccx_number(x: f64) -> String {
+    [format!("{}", x), format!("{:e}", x)]
+        .into_iter()
+        .find(|s| s.len() <= CCX_NUMBER_WIDTH)
+        .unwrap_or_else(|| format!("{:.12e}", x))
 }
 
 /// `N_F<n>` and `S_F<n>` for every CAD surface n, in surface order. A triangle is matched to the
@@ -276,6 +287,32 @@ $EndElements
                 (v[0].parse().unwrap(), [v[1].parse().unwrap(), v[2].parse().unwrap(), v[3].parse().unwrap()])
             })
             .collect()
+    }
+
+    /// ccx reads at most 20 characters per number on a *NODE line.
+    #[test]
+    fn every_coordinate_fits_in_20_characters_and_keeps_its_value() {
+        let noisy = ONE_TET10
+            .replacen("0 0 0\n", "6.661338147751002e-16 -1.2345678901234567e-15 -0.00012345678901234567\n", 1)
+            .replacen("1 0 0\n", "-38.49999999999999 1.0000000000000002 -123456.78901234567\n", 1);
+        let text = to_include(&parse(&noisy).unwrap(), "test").unwrap();
+        let body = text.split("*NODE, NSET=Nall\n").nth(1).unwrap().split('*').next().unwrap();
+        for line in body.lines() {
+            for field in line.split(',').skip(1).map(str::trim) {
+                assert!(field.len() <= 20, "{:?} has {} characters", field, field.len());
+            }
+        }
+        let xyz = coords(&text);
+        let want = [
+            (1, [6.661338147751002e-16, -1.2345678901234567e-15, -0.00012345678901234567]),
+            (2, [-38.49999999999999, 1.0000000000000002, -123456.78901234567]),
+        ];
+        for (node, p) in want {
+            for k in 0..3 {
+                let (got, want) = (xyz[&node][k], p[k]);
+                assert!((got - want).abs() <= 1e-12 * want.abs(), "node {} coordinate {}: {} vs {}", node, k, got, want);
+            }
+        }
     }
 
     #[test]
