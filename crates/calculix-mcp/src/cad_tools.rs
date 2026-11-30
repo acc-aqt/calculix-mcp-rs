@@ -402,4 +402,42 @@ mod tests {
         assert!(!dir.join(".calculix-mcp").exists(), "no Gmsh run was staged");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn paths_outside_the_models_folder_are_refused() {
+        let (dir, roots) = sandbox("outside");
+        let (other, _) = sandbox("outside-other");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        std::fs::copy(FIXTURE, other.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        let cfg = fake_gmsh(&dir, "exit 1");
+        let outside_step = other.join("block_hole.step").display().to_string();
+        let outside_out = other.join("out.inp").display().to_string();
+        let relative_step = format!("../{}/block_hole.step", other.file_name().unwrap().to_string_lossy());
+        for p in [
+            CadMeshIn {
+                step_path: outside_step,
+                ..input(4.0)
+            },
+            CadMeshIn {
+                step_path: relative_step,
+                ..input(4.0)
+            },
+            CadMeshIn {
+                output_path: outside_out,
+                ..input(4.0)
+            },
+            CadMeshIn {
+                output_path: "../out.inp".into(),
+                ..input(4.0)
+            },
+        ] {
+            let what = format!("{} -> {}", p.step_path, p.output_path);
+            let e = mesh(roots.clone(), Some(cfg.clone()), p).await.unwrap_err();
+            assert_eq!(e.code, "PATH_OUTSIDE_ROOTS", "{}: {}", what, e.message);
+        }
+        assert!(!other.join("out.inp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
 }
