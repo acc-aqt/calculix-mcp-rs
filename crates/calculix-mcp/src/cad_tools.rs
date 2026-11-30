@@ -156,7 +156,7 @@ fn sizes(p: &CadMeshIn) -> Result<Sizes, ToolError> {
 fn cut_planes(p: &CadMeshIn) -> Result<Vec<CutPlane>, ToolError> {
     let mut planes = Vec::new();
     for (i, c) in p.cut_planes.iter().enumerate() {
-        let len = c.normal.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let len = norm(c.normal);
         if !c.point.iter().all(|x| x.is_finite()) {
             return Err(ToolError::invalid(format!(
                 "cut_planes[{}].point must be three finite numbers, got {:?}",
@@ -171,7 +171,7 @@ fn cut_planes(p: &CadMeshIn) -> Result<Vec<CutPlane>, ToolError> {
         }
         planes.push(CutPlane {
             point: c.point,
-            normal: c.normal.map(|x| x / len),
+            normal: unit(c.normal),
         });
     }
     Ok(planes)
@@ -183,6 +183,11 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn norm(a: [f64; 3]) -> f64 {
     dot(a, a).sqrt()
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let len = norm(a);
+    a.map(|x| x / len)
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -202,8 +207,7 @@ fn in_plane_axes(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     };
     let mut axis = [0.0; 3];
     axis[k] = 1.0;
-    let u = cross(n, axis);
-    let u = u.map(|x| x / norm(u));
+    let u = unit(cross(n, axis));
     (u, cross(n, u))
 }
 
@@ -497,8 +501,7 @@ fn rounded(x: f64, decimals: i32) -> f64 {
 /// Mean outward unit normal of a surface's mesh faces, weighted by area.
 fn mean_normal(faces: &[cgx_core::Face]) -> [f64; 3] {
     let sum = faces.iter().fold([0.0; 3], |acc, f| [0, 1, 2].map(|k| acc[k] + f.area * f.normal[k]));
-    let len = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
-    sum.map(|x| x / len)
+    unit(sum)
 }
 
 /// One row of the face table: OpenCASCADE's area and centroid, the geometry its surface type has (plane: outward normal from
@@ -523,7 +526,7 @@ fn face_row(m: &cgx_core::InpMesh, name: String, surface: Surface, area: f64, ce
             row.normal = (!faces.is_empty()).then(|| mean_normal(&faces).map(|x| rounded(x, 9)));
         }
         Surface::Cylinder { origin, axis, radius } => {
-            let along: f64 = (0..3).map(|k| (centroid[k] - origin[k]) * axis[k]).sum();
+            let along = dot([0, 1, 2].map(|k| centroid[k] - origin[k]), axis);
             row.axis = Some(Axis {
                 point: [0, 1, 2].map(|k| rounded(origin[k] + along * axis[k], 6)),
                 direction: axis.map(|x| rounded(x, 9)),
