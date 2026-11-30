@@ -1149,4 +1149,46 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn gmsh_two_cut_planes_keep_a_quarter_with_sets_for_every_cut_face() {
+        let Some(cfg) = real_gmsh() else { return };
+        let (dir, roots) = sandbox("quarter");
+        std::fs::copy(FIXTURE, dir.join("block_hole.step")).unwrap();
+        let roots = Arc::new(roots);
+        // x <= 20 through the hole axis and z <= 5: the x cut meets the hole, so it leaves two 11 x 5 mm faces.
+        let p = CadMeshIn {
+            cut_planes: vec![plane([20.0, 0.0, 0.0], [1.0, 0.0, 0.0]), plane([0.0, 0.0, 5.0], [0.0, 0.0, 1.0])],
+            ..input(4.0)
+        };
+        let out = mesh(roots.clone(), Some(cfg), p).await.unwrap();
+        let volume = checked_volume(&roots, &dir, "block_hole.inp");
+        assert!((volume / CAD_VOLUME - 0.25).abs() < 0.005, "quarter {} of CAD {}", volume, CAD_VOLUME);
+
+        let cut: Vec<(&str, [f64; 3], f64)> = out
+            .faces
+            .iter()
+            .filter(|f| f.cut)
+            .map(|f| (f.name.as_str(), f.normal.unwrap(), f.area))
+            .collect();
+        let half_lid = 600.0 - 8.0 * std::f64::consts::PI;
+        let want = [([0.0, 0.0, 1.0], half_lid), ([1.0, 0.0, 0.0], 55.0), ([1.0, 0.0, 0.0], 55.0)];
+        assert_eq!(cut.len(), 3, "{:?}", out.faces);
+        let mut by_normal: Vec<([f64; 3], f64)> = cut.iter().map(|c| (c.1, c.2)).collect();
+        by_normal.sort_by(|a, b| b.0[2].partial_cmp(&a.0[2]).unwrap());
+        for ((normal, area), (want_normal, want_area)) in by_normal.iter().zip(want) {
+            assert!(close(normal, &want_normal, 1e-9) && (area - want_area).abs() < 1e-6 * want_area, "{:?}", cut);
+        }
+
+        let m = cgx_core::read_inp_mesh(&dir.join("block_hole.inp")).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for (name, normal, _) in &cut {
+            assert!(seen.insert(*name), "one row per cut face: {:?}", cut);
+            assert!(!m.sets[&format!("N_{}", name)].node_ids.is_empty(), "N_{}", name);
+            let faces = cgx_core::faces_of_surface(&m, &format!("S_{}", name)).unwrap();
+            assert!(!faces.is_empty(), "S_{}", name);
+            assert!(faces.iter().all(|f| close(&f.normal, normal, 1e-9)), "S_{} faces out along {:?}", name, normal);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
