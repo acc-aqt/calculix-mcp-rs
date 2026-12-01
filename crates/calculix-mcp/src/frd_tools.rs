@@ -19,6 +19,12 @@ use std::collections::HashSet;
 
 const UNITS_NOTE: &str =
     "Values are unit-agnostic (deck units). 'value' is time or frequency depending on the analysis.";
+const MODAL_NOTE: &str = "Steps with analysis MODAL hold mode shapes: 'value' is the eigenfrequency, and their displacement and stress amplitudes are normalised, not physical magnitudes.";
+
+/// True when any dataset of the step comes from a modal (frequency or buckling) analysis.
+fn is_modal(index: &FrdIndex, step: &StepRef) -> bool {
+    step.entries.iter().any(|&e| index.entries()[e].analysis.to_uppercase().contains("MODAL"))
+}
 
 // ---------- shared pieces ----------
 
@@ -351,7 +357,7 @@ pub fn summary(roots: &Roots, p: FrdSummaryIn) -> Result<FrdSummaryOut, ToolErro
         ));
     }
     if index.entries().iter().any(|e| e.analysis.to_uppercase().contains("MODAL")) {
-        notes.push("Steps with analysis MODAL hold mode shapes: 'value' is the eigenfrequency, and their displacement and stress amplitudes are normalised, not physical magnitudes.".into());
+        notes.push(MODAL_NOTE.into());
     }
     let mut envelope = Map::new();
     envelope.insert("u_max".into(), u_max.json());
@@ -603,6 +609,9 @@ pub fn query_set(roots: &Roots, p: FrdQueryIn) -> Result<FrdQueryOut, ToolError>
             if stress { "STRESS" } else { "DISP" }
         ));
     }
+    if chosen.iter().any(|&i| is_modal(&index, &index.steps()[i])) {
+        notes.push(MODAL_NOTE.into());
+    }
 
     // Top-N nodes at one step.
     let mut top = None;
@@ -781,6 +790,8 @@ mod tests {
         assert_eq!(top.nodes.rows[0][1], all.envelope["vm_max"][0], "first ranked node carries the peak");
         assert_eq!(top.nodes.rows[0][0], all.envelope["vm_max"][1]);
 
+        assert!(!all.notes.iter().any(|n| n == MODAL_NOTE), "static run carries no modal note");
+
         let tip = query_set(&roots, query("NNTIP", Quantity::Displacement, 0)).unwrap();
         assert_eq!(tip.set.nodes, 161);
         assert_eq!(tip.steps.rows[0].len(), DISP_COLUMNS.len());
@@ -802,6 +813,34 @@ mod tests {
         .unwrap();
         assert_eq!(listed.sets.rows.len(), 2);
         assert_eq!(listed.sets.rows[0][2], json!(161));
+    }
+
+    /// A set query on a modal run repeats that mode-shape amplitudes are normalised.
+    #[test]
+    fn modal_query_carries_the_normalised_note() {
+        let dir = crate::paths::test_data("test");
+        if !dir.join("beam_modal.frd").exists() {
+            eprintln!("Skipping: beam_modal.frd not found");
+            return;
+        }
+        let roots = Roots::new(vec![dir]).unwrap();
+        let q = query_set(
+            &roots,
+            FrdQueryIn {
+                path: "beam_modal.frd".into(),
+                set: "+all".into(),
+                inp_path: None,
+                quantity: Quantity::Stress,
+                steps: StepSel::default(),
+                offset: 0,
+                limit: None,
+                top_n: 0,
+                top_by: None,
+                top_step: None,
+            },
+        )
+        .unwrap();
+        assert!(q.notes.iter().any(|n| n == MODAL_NOTE), "{:?}", q.notes);
     }
 
     /// Cyclic symmetry modal run with complex results; skipped when the sample is absent.

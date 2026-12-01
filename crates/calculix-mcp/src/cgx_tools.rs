@@ -655,9 +655,49 @@ fn tail_of(path: &Path, max: u64) -> (String, u64) {
     (String::from_utf8_lossy(&buf).into_owned(), len)
 }
 
+/// Remove the start banner of cgx_glfw: a block opened by a line of `=` and closed by the
+/// third such line, at the very start of stdout. Output without that block is returned as is.
+fn strip_banner(text: &str) -> &str {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.len() >= 20 && t.bytes().all(|b| b == b'=')
+    };
+    let mut lines = text.split_inclusive('\n');
+    let mut pos = 0;
+    let mut rules = 0;
+    for (k, line) in lines.by_ref().enumerate() {
+        if k == 0 && line.trim().is_empty() {
+            pos += line.len();
+            continue;
+        }
+        if rules == 0 && !rule(line) {
+            return text;
+        }
+        pos += line.len();
+        if rule(line) {
+            rules += 1;
+            if rules == 3 {
+                return &text[pos..];
+            }
+        }
+        if k > 40 {
+            break;
+        }
+    }
+    text
+}
+
 /// The last `TAIL_BYTES` of stdout then stderr, with a marker when anything was cut.
+/// The cgx start banner carries no information and is left out.
 fn output_tail(run_dir: &Path) -> String {
     let (out, out_len) = tail_of(&run_dir.join("stdout.log"), TAIL_BYTES);
+    let (out, out_len) = if out_len == out.len() as u64 {
+        let kept = strip_banner(&out).to_string();
+        let len = kept.len() as u64;
+        (kept, len)
+    } else {
+        (out, out_len)
+    };
     let (err, err_len) = tail_of(&run_dir.join("stderr.log"), TAIL_BYTES);
     let mut text = out;
     if err_len > 0 {
@@ -932,6 +972,24 @@ pub fn help(p: CgxHelpIn) -> CgxHelpOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_banner_drops_only_the_cgx_start_block() {
+        let rule = "=".repeat(80);
+        let banner = format!(
+            "\n{r}\n                     CalculiX GraphiX (CGX) - GLFW Edition\n{r}\n  Original Authors : Klaus Wittig\n  Disclaimer:\n  Provided AS IS.\n{r}\n",
+            r = rule
+        );
+        let body = " script.fbd opened\n ready\n";
+        assert_eq!(strip_banner(&format!("{}{}", banner, body)), body);
+        // No banner, or an unfinished one: unchanged.
+        assert_eq!(strip_banner(body), body);
+        let partial = format!("{r}\n title\n{r}\n authors\n", r = rule);
+        assert_eq!(strip_banner(&partial), partial);
+        // A rule later in the output is not a banner.
+        let late = format!(" reading\n{r}\n{r}\n{r}\n", r = rule);
+        assert_eq!(strip_banner(&late), late);
+    }
 
     /// Every ```fbd block of the cheat sheet.
     fn examples() -> Vec<String> {

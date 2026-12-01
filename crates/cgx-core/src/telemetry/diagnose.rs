@@ -187,6 +187,10 @@ const ADV_LOOP: &str = "The increment keeps shrinking. Check the procedure card 
 const ADV_DIVERGED: &str = "Check for rigid-body motion (missing *BOUNDARY), material instability or excessive load. Run inp_inspect and review the step's cards.";
 const ADV_SLOW: &str =
     "Converging but expensive. A smaller increment or a tighter contact definition usually reduces iterations.";
+const ADV_NO_DATA: &str = "No .sta, .cvg or .json found for this job yet. Check the job path, or wait until the solver has written its first increment.";
+const ADV_LINEAR: &str =
+    "Linear or single-pass analysis (for example a frequency step): no convergence problems found. Nothing to fix.";
+const ADV_SMOOTH: &str = "Converged smoothly in few iterations per increment. Nothing to fix.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
@@ -297,7 +301,7 @@ pub fn diagnose(
     scan_stdout(ctx, th, &mut cands, &mut messages);
 
     if sta.is_empty() && cvg.is_empty() && ctx.json_steps.is_empty() {
-        cands.push(Cand { f: finding("N1", Severity::Info, None, vec![], 1, ""), score: 0.0 });
+        cands.push(Cand { f: finding("N1", Severity::Info, None, vec![], 1, ADV_NO_DATA), score: 0.0 });
     }
 
     // Index the telemetry.
@@ -596,7 +600,7 @@ pub fn diagnose(
             let json_ok = !json_f.is_empty() && json_f.iter().all(|(_, c)| *c);
             let sta_linear = !sta_f.is_empty() && sta_f.iter().all(|r| r.att == 1 && r.itrs <= 1);
             if json_ok || sta_linear {
-                cands.push(Cand { f: finding("L1", Severity::Info, None, vec![], 1, ""), score: 0.0 });
+                cands.push(Cand { f: finding("L1", Severity::Info, None, vec![], 1, ADV_LINEAR), score: 0.0 });
             }
         } else if !wa.is_empty() {
             let rhos: Vec<f64> = wa.iter().filter_map(|a| rho(&a.r, th)).collect();
@@ -614,7 +618,7 @@ pub fn diagnose(
                     ev.push(("rho", m));
                 }
                 ev.push(("att", 1.0));
-                cands.push(Cand { f: finding("S1", Severity::Info, None, ev, win.len(), ""), score: 0.0 });
+                cands.push(Cand { f: finding("S1", Severity::Info, None, ev, win.len(), ADV_SMOOTH), score: 0.0 });
             }
         }
     }

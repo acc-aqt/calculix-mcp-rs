@@ -21,4 +21,10 @@ First public version. It is not yet tagged.
 - `cgx-top`, a terminal dashboard and command-line tool for results and decks.
 - CI on Linux x86_64 and arm64, macOS and Windows, plus an end-to-end solve with CalculiX MultiSolver and with stock ccx.
 
+### Fixed
+
+- `frd_query_set` now repeats that modal stress and displacement amplitudes are normalised, as `frd_summary` already did.
+- `ccx_diagnose` gives advice for every verdict; linear, smooth and no-data runs no longer return an empty `advice`.
+- `cgx_run_batch` leaves the cgx start banner out of `output_tail`.
+
 [Unreleased]: https://github.com/carlomontec/calculix-mcp-rs/commits/main
