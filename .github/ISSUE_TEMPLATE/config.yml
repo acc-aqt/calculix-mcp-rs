@@ -5,4 +5,4 @@ contact_links:
     about: Report security problems privately, not as a public issue.
   - name: Tool reference
     url: https://github.com/carlomontec/calculix-mcp-rs/blob/main/docs/TOOLS.md
-    about: What each of the 18 tools does, with examples.
+    about: What each of the 20 tools does, with examples.

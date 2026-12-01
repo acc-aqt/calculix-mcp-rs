@@ -96,8 +96,8 @@ All flags, client setups, platform notes, the safety model and limitations are i
 
 | Stage | Tools |
 |---|---|
-| Setup | `models_folder` |
-| Decks | `inp_inspect`, `inp_cards`, `inp_consolidate`, `inp_edit` |
+| Setup | `server_status`, `models_folder` |
+| Decks | `inp_inspect`, `inp_cards`, `inp_card_help`, `inp_consolidate`, `inp_edit` |
 | Geometry | `cgx_run_batch`, `cgx_help` |
 | Mesh | `mesh_check`, `mesh_select`, `mesh_contact_pairs` |
 | Solve | `ccx_solve`, `ccx_job_status`, `ccx_job_cancel`, `ccx_job_list`, `ccx_diagnose` |
@@ -171,3 +171,5 @@ Bug reports, decks that break a tool, and pull requests are welcome. See [CONTRI
 Copyright (C) 2026 Carlo Daniel Monjaraz Tec.
 
 Licensed under the [GNU Affero General Public License v3.0](LICENSE) or later. You may use, modify and sell this software. If you distribute it, or let people use a modified version over a network, you must make the complete source available under the same license and keep the copyright notices.
+
+The keyword-card reference (`crates/calculix-mcp/resources/ccx_cards.md`) is generated from the CalculiX manual, (C) Guido Dhondt, GNU GPL version 2 or later.

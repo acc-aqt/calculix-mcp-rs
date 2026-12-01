@@ -378,6 +378,21 @@ impl JobManager {
         self
     }
 
+    /// The configured solvers, the default first.
+    pub fn solvers(&self) -> &[Solver] {
+        &self.0.solvers
+    }
+
+    /// Names of the environment variables passed through to the solver.
+    pub fn env_passthrough(&self) -> &[String] {
+        &self.0.env_passthrough
+    }
+
+    /// Largest size one run directory may reach.
+    pub fn max_run_bytes(&self) -> u64 {
+        self.0.max_run_bytes
+    }
+
     pub fn solver_names(&self) -> Vec<String> {
         self.0.solvers.iter().map(|s| s.name.clone()).collect()
     }

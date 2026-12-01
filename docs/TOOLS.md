@@ -1,4 +1,4 @@
-# The 18 tools of calculix-mcp
+# The 20 tools of calculix-mcp
 
 These tools let an AI assistant read, check, edit and solve CalculiX models for you. You talk to the assistant in plain language and it picks the tools; you never call them by hand. Paths are relative to the models folder, the folder that holds your models (see `models_folder`). The examples below were run for real; numbers are shortened and are in deck units.
 
@@ -6,9 +6,11 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 
 | Group | Tool | In one line |
 |---|---|---|
-| Setup | `models_folder` | Show or switch the folder with your models |
+| Setup | `server_status` | What is ready: solvers and versions, cgx, models folder, jobs, and fixes for anything missing |
+| | `models_folder` | Show or switch the folder with your models |
 | Decks | `inp_inspect` | Summary of a deck and its includes: flags, steps, sets, materials |
 | | `inp_cards` | Show specific keyword cards with file and line |
+| | `inp_card_help` | The manual's syntax, parameters and examples for any keyword card |
 | | `inp_consolidate` | Flatten a multi-file deck into one file |
 | | `inp_edit` | Change cards, written to a new deck with a diff |
 | Geometry and meshing | `cgx_help` | CalculiX GraphiX command reference with tested examples |
@@ -26,6 +28,18 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 | | `frd_query_set` | Exact stress or displacement values on one set |
 
 ## Setup
+
+### `server_status`
+**What it's for.** A first look at what the server can do right now, before any real work. The assistant calls it at the start of a session; it also explains why a tool is disabled.
+
+**Try:** "Is CalculiX set up?" or "Which solver are you using?"
+
+**You get:** `solvers: [{name: "ccx", found: true, telemetry: "json", version: "Version 2.24; MultiSolver edition v2.24-multisolver-0.2"}]`, `jobs: {total: 1, active: 0, by_state: {SUCCEEDED: 1}}`, `max_run_gb: 50` and the finding "No cgx configured: cgx_run_batch is disabled. Restart the server with --cgx PATH."
+
+**Good to know:**
+- The version comes from running the solver with `-v` once per session, in an empty private folder, with a 5 s limit. A solver that does not answer gets a finding, not an error.
+- Only the names of `--env-passthrough` variables are shown, never their values.
+- Works without a models folder; then `findings` says how to set one.
 
 ### `models_folder`
 **What it's for.** Shows which folder the other tools work in, and switches to another one when you name it. Without `--root` the server starts in the folder your client opened (or the workspace folders it reports), so you rarely need it.
@@ -62,6 +76,18 @@ These tools let an AI assistant read, check, edit and solve CalculiX models for 
 
 **Good to know:**
 - If nothing matches, the answer lists the most frequent keywords in the deck.
+
+### `inp_card_help`
+**What it's for.** Look up how a CalculiX keyword card is written, straight from the CalculiX 2.24 manual, so the assistant does not guess parameters or data-line layouts.
+
+**Try:** "How do I write a contact pair?" or "What goes on the data lines of *ELASTIC for orthotropic material?"
+
+**You get:** For "contact pair": `*CONTACT PAIR`, keyword type `model definition`, the required parameters INTERACTION and TYPE, the data line "slave surface, master surface", the example `*CONTACT PAIR,INTERACTION=IN1,ADJUST=0.01` / `dep,ind`, example decks `contact1, contact2` and related cards such as `*SURFACE` and `*SURFACE INTERACTION`.
+
+**Good to know:**
+- Names work in any spelling: `*CONTACT PAIR`, `contact pair`, `contactpair`. A partial name returns the closest card and lists the others (`surface` gives `*SURFACE` plus `*SURFACE BEHAVIOR`, `*SURFACE INTERACTION`); a near spelling (`*BOUNDRY`) is corrected and says so.
+- Long descriptions are shortened; ask for the full section when needed. The syntax and examples are always complete.
+- Without a card name it lists all 142 cards with their keyword type. Needs no models folder.
 
 ### `inp_consolidate`
 **What it's for.** Flatten a deck that uses `*INCLUDE` into a single `.inp` file.
@@ -267,4 +293,4 @@ Needs `--ccx`. Solves run on a private copy of the deck in `<root>/.calculix-mcp
 
 - Install and connect: see "Install and connect" in the [README](../README.md#install-and-connect); all flags are in the [server README](../crates/calculix-mcp/README.md#run-and-flags).
 - `--ccx NAME=PATH` enables solving (`ccx_solve`, the job tools, `ccx_diagnose` on live jobs); `--cgx PATH` enables geometry and meshing (`cgx_run_batch`).
-- Everything else, including `.inp` tools, mesh tools and `frd_*`, needs only a models folder; `cgx_help` needs nothing.
+- Everything else, including `.inp` tools, mesh tools and `frd_*`, needs only a models folder; `server_status`, `inp_card_help` and `cgx_help` need nothing.

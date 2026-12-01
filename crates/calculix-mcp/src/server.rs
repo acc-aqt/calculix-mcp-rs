@@ -7,7 +7,9 @@ use crate::error::ToolError;
 use crate::folder::{self, Change, ModelsFolder};
 use crate::jobs::JobManager;
 use crate::paths::Roots;
-use crate::{ccx_tools, cgx_tools, contact_tools, edit_tools, frd_tools, inp_tools, mesh_tools};
+use crate::{
+    card_tools, ccx_tools, cgx_tools, contact_tools, edit_tools, frd_tools, inp_tools, mesh_tools, status_tools,
+};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig};
 use rmcp::service::{NotificationContext, Peer, RequestContext};
@@ -15,7 +17,7 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, Json, RoleServer, ServerH
 use std::sync::Arc;
 use std::time::Duration;
 
-const INSTRUCTIONS: &str = "Native CalculiX tools. Decks: inp_inspect, then inp_cards to read specific cards; inp_consolidate to flatten, inp_edit to change a deck (new files, diff and re-check; never in place). Mesh: mesh_check before a long solve (parts, free nodes, inverted elements, volume, mass, undefined sets), mesh_select to find and save faces by geometry as a *SURFACE or *NSET include file, mesh_contact_pairs to find faces of different parts that face each other within a gap and save them as slave/master surfaces with a contact-card template. Solving: ccx_solve starts a background job, ccx_job_status (wait_s=30) follows it, ccx_job_cancel stops it, ccx_job_list lists recent jobs (also finished ones on disk), ccx_diagnose explains convergence. Geometry and meshing: cgx_help for command syntax, then cgx_run_batch runs a CalculiX GraphiX script headlessly and summarises the meshes it writes. Results: frd_summary first, \
+const INSTRUCTIONS: &str = "Native CalculiX tools. Start with server_status: it shows which solvers and cgx are available, the models folder and running jobs, with fixes for anything missing. Decks: inp_inspect, then inp_cards to read specific cards; inp_card_help gives the manual's syntax, parameters and examples for any keyword card (use it before writing or changing a card); inp_consolidate to flatten, inp_edit to change a deck (new files, diff and re-check; never in place). Mesh: mesh_check before a long solve (parts, free nodes, inverted elements, volume, mass, undefined sets), mesh_select to find and save faces by geometry as a *SURFACE or *NSET include file, mesh_contact_pairs to find faces of different parts that face each other within a gap and save them as slave/master surfaces with a contact-card template. Solving: ccx_solve starts a background job, ccx_job_status (wait_s=30) follows it, ccx_job_cancel stops it, ccx_job_list lists recent jobs (also finished ones on disk), ccx_diagnose explains convergence. Geometry and meshing: cgx_help for command syntax, then cgx_run_batch runs a CalculiX GraphiX script headlessly and summarises the meshes it writes. Results: frd_summary first, \
 then frd_sets and frd_query_set for exact per-set values. Paths are relative to the models folder; models_folder shows it and switches it when the user names another project folder. \
 Never estimate stresses, displacements or frequencies; query them.";
 
@@ -24,6 +26,8 @@ pub struct CalculixServer {
     folder: Arc<ModelsFolder>,
     jobs: JobManager,
     cgx: Option<Arc<cgx_tools::CgxConfig>>,
+    /// Solver versions from `-v`, probed once on the first server_status call
+    versions: Arc<tokio::sync::OnceCell<Vec<Option<String>>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -57,7 +61,7 @@ fn client_has_roots(peer: &Peer<RoleServer>) -> bool {
 
 impl CalculixServer {
     pub fn new(folder: Arc<ModelsFolder>, jobs: JobManager) -> Self {
-        Self { folder, jobs, cgx: None, tool_router: Self::tool_router() }
+        Self { folder, jobs, cgx: None, versions: Arc::default(), tool_router: Self::tool_router() }
     }
 
     /// The active models folder(s), read at the start of each tool call.
@@ -106,6 +110,26 @@ impl CalculixServer {
             self.apply(change, "models_folder tool").await;
         }
         Ok(Json(self.folder.view()))
+    }
+
+    #[tool(
+        name = "server_status",
+        description = "Call first in a session. Shows the configured solvers (path, version, telemetry), whether cgx is enabled, the models folder, job counts per state and the disk limit per run, plus findings: what is missing or limited and how to fix it. Works without a models folder.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn server_status(&self) -> Result<Json<status_tools::ServerStatusOut>, ToolError> {
+        let versions = self
+            .versions
+            .get_or_init(|| status_tools::probe_versions(self.jobs.solvers(), self.jobs.env_passthrough()))
+            .await
+            .clone();
+        let roots = self.folder.current_settled().await.ok();
+        let jobs = self.jobs.clone();
+        let counts =
+            tokio::task::spawn_blocking(move || status_tools::job_counts(&jobs, roots.as_ref().map(|r| r.first())))
+                .await
+                .map_err(ToolError::internal)?;
+        Ok(Json(status_tools::status(&self.jobs, &versions, self.cgx.as_deref(), self.folder.view(), counts)))
     }
 
     /// Enable cgx_run_batch with this CGX binary.
@@ -234,6 +258,18 @@ impl CalculixServer {
         Parameters(p): Parameters<inp_tools::InpCardsIn>,
     ) -> Result<Json<inp_tools::InpCardsOut>, ToolError> {
         blocking(self.roots().await?, move |r| inp_tools::cards(r, p)).await
+    }
+
+    #[tool(
+        name = "inp_card_help",
+        description = "CalculiX keyword-card reference from the CalculiX 2.24 manual: where the card may appear, its parameters, the first-line and data-line layout, examples, example decks and related cards. Accepts '*CONTACT PAIR', 'contact pair' or a partial name; without card it lists all 142 cards. Use before writing or editing a card instead of guessing its syntax.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn inp_card_help(
+        &self,
+        Parameters(p): Parameters<card_tools::CardHelpIn>,
+    ) -> Result<Json<card_tools::CardHelpOut>, ToolError> {
+        card_tools::card_help(p).map(Json)
     }
 
     #[tool(

@@ -43,6 +43,13 @@ if "=" in ccx_arg:
 else:
     solver_name, ccx = "ccx", ccx_arg
 s = Server(["--root", "target/mcp-solve/cube", "--ccx", f"{solver_name}={ccx}"])
+err, status = s.call("server_status"); show("status:", status)
+assert not err and status["solvers"][0]["name"] == solver_name and status["solvers"][0]["found"], status
+assert status["solvers"][0]["version"], status  # ccx -v answered within the timeout
+assert status["jobs"]["total"] == 0 and not status["cgx"]["enabled"], status
+err, card = s.call("inp_card_help", card="contact pair"); show("card:", card, 300)
+assert not err and card["card"]["name"] == "*CONTACT PAIR" and "INTERACTION=" in card["card"]["syntax"], card
+err, card = s.call("inp_card_help", card="*NO SUCH CARD"); assert err and card["code"] == "UNKNOWN_CARD", card
 print("tools:", sorted(t["name"] for t in s.rpc("tools/list", {})["tools"]), "\n")
 show("unknown solver:", s.call("ccx_solve", inp_path="cube.inp", solver="pardiso")[1])
 err, job = s.call("ccx_solve", inp_path="cube.inp", threads=2, label="smoke"); show("solve:", job); assert not err
@@ -77,6 +84,7 @@ print("original deck dir untouched:", sorted(os.listdir("target/mcp-solve/cube")
 jobs = s.call("ccx_job_list", limit=5)[1]
 show("job list:", jobs)
 assert jobs["jobs"]["columns"][-1] == "telemetry_source" and jobs["jobs"]["rows"][0][-1] == src, jobs
+err, status = s.call("server_status"); assert not err and status["jobs"]["by_state"] == {"SUCCEEDED": 1}, status
 show("cancel finished job:", s.call("ccx_job_cancel", job_id=jid)[1])
 show("unknown job:", s.call("ccx_job_status", job_id="j0-dead")[1])
 s.p.stdin.close(); s.p.wait(timeout=20)

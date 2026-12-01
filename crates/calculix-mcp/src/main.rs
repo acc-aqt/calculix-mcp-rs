@@ -6,6 +6,7 @@
 //! stdout carries JSON-RPC only; all diagnostics go to stderr.
 #![deny(clippy::print_stdout)]
 
+mod card_tools;
 mod ccx_tools;
 mod cgx_tools;
 mod contact_tools;
@@ -18,6 +19,7 @@ mod jobs;
 mod mesh_tools;
 mod paths;
 mod server;
+mod status_tools;
 
 use clap::Parser;
 use rmcp::ServiceExt;

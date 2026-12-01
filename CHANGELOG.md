@@ -8,13 +8,14 @@ First public version. It is not yet tagged.
 
 ### Added
 
-- `calculix-mcp`, a Model Context Protocol server with 18 tools:
+- `calculix-mcp`, a Model Context Protocol server with 20 tools:
   - Decks: `inp_inspect`, `inp_cards`, `inp_consolidate`, `inp_edit`, which follow the whole `*INCLUDE` tree and write edits to new files with a diff.
   - Geometry and meshing through CalculiX GraphiX: `cgx_run_batch`, `cgx_help`.
   - Mesh: `mesh_check`, `mesh_select`, `mesh_contact_pairs`.
   - Solving: `ccx_solve`, `ccx_job_status`, `ccx_job_cancel`, `ccx_job_list`, `ccx_diagnose`, with stock CalculiX or CalculiX MultiSolver and its JSON telemetry.
   - Results: `frd_summary`, `frd_sets`, `frd_query_set`, with exact values and node ids from ASCII or binary `.frd` files.
-  - Setup: `models_folder`.
+  - Setup: `models_folder`, and `server_status`, which reports the server version, the configured solvers and CalculiX GraphiX, and the models folder.
+  - Reference: `inp_card_help`, which looks up any CalculiX keyword card in a reference generated from the CalculiX 2.24 manual.
 - A safety model: the server is confined to the models folder, has no shell, clears the solver's environment, runs each solve in its own directory and cleans up the solver's whole process group.
 - `cgx-core`, the library: a lazy `.frd` index, an `.inp` parser and card editor, mesh checks, face selection, contact search and `.sta`/`.cvg` convergence diagnosis.
 - `cgx-top`, a terminal dashboard and command-line tool for results and decks.
